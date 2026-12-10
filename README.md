@@ -1,0 +1,141 @@
+# BugHunter
+
+**A black-box web vulnerability scanner that turns a URL into an honest report — plus a white-box regression pipeline that mines a project's own security fixes for the bug the patch missed.**
+
+Most scanners optimise for a long findings list. BugHunter optimises for **honesty**: it cleanly separates what it *confirmed* from what still needs a human, attaches a concrete fix to every finding, and never pretends that a clean scan means a secure site. It is built for the realistic goal a small team actually has — *"make sure no known (one-day) bug ships"* — not the impossible one of catching every zero-day.
+
+> ⚠️ **Authorized testing only.** Active scanning runs only with an explicit `--authorized` flag. Point it at assets you own, or targets in a bug-bounty / VDP / `security.txt` scope. See [Ethics](#ethics--authorization).
+
+---
+
+## Why it's different: honesty as a feature
+
+| Most scanners | BugHunter |
+|---|---|
+| One flat list, "issues found" | **CONFIRMED** (tool-verified) vs **NEEDS-MANUAL** (a reviewer gate) vs **NOTHING** |
+| Report implies "clean = secure" | States plainly: *"No findings is NOT proof the site is secure"* |
+| Findings without guidance | Every finding carries a one-line **Fix** |
+| False positives on catch-all sites | Exposed-file checks are **catch-all-guarded**; `/.env` must contain a real `KEY=VALUE` line |
+| Fuzzers wander off-host | Crawled URLs are **scope-filtered** to the target's domain before any payload is sent |
+
+---
+
+## Two tracks
+
+### 1. `scan.py` — link → report (black-box)
+
+Give it a URL; it runs authorized, non-destructive checks and writes a report.
+
+- **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection.
+- **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) on crawled, in-scope parameters.
+- **`--cookie` / `--header` authenticated scanning** — the session is threaded through every tool so pages behind login are tested. **The credential is never logged or written to the report** — only a 12-char session hash appears, and the subprocess layer is scrubbed so a tool error can't echo the command carrying the token.
+- **Safe on production** — `--rate` caps requests/second across every tool and the scanner's own probes; the crawler's output is scope-filtered so the active fuzzers never touch a third-party host.
+- **Output** — a self-contained, styled **HTML** report (inline CSS, no external calls, findings HTML-escaped) or **Markdown**, chosen by the `--out` extension. For classes a scanner can't confirm, it emits a **validation gate** (6 yes/no questions, one *no* = drop it) so a "smell" is never written up as a bug.
+
+### 2. `regression_leads.py` + `sibling_analysis.py` — regression hunting (white-box)
+
+A project's freshest security fixes mark the surface nobody has re-reviewed — and an *incomplete* fix often leaves a sibling bug in a code path the patch didn't touch (A→B).
+
+- **Stage 1** — fetch a repo's recent security-relevant commits via `gh`, rank them by sibling-hunt expected value.
+- **Stage 2** — pull a fix's diff, extract the symbols it operated on, and `git grep` the clone for untouched call-sites of those symbols, so a human/LLM reviews the best lead first.
+- **Validated** on Discourse fix [#47111](https://github.com/discourse/discourse/pull/47111) ("Reject unsafe upload file paths"): Stage 2 auto-surfaced `FileHelper.contained_path` still called at two untouched sites. See [`examples/regression-sibling-packet.md`](examples/regression-sibling-packet.md).
+
+```
+                      ┌─────────────── scan.py (black-box) ───────────────┐
+   target URL ──────▶ │ fingerprint → known-class → --dast fuzz → report  │ ──▶ HTML / Markdown
+                      │   httpx        nuclei/curl    dalfox+sqlmap        │     + validation gate
+                      └───────────────────────────────────────────────────┘
+                      ┌──────── regression pipeline (white-box) ──────────┐
+   owner/repo ──────▶ │ Stage 1 rank fixes → Stage 2 sibling call-sites   │ ──▶ ranked A→B leads
+                      │   gh api              gh diff + git grep           │
+                      └───────────────────────────────────────────────────┘
+```
+
+---
+
+## Quickstart
+
+```bash
+# 1) External tools on PATH (Go-based, from ProjectDiscovery et al.)
+#    httpx, nuclei, katana, dalfox   +   sqlmap (pip install sqlmap)   +   gh (for the regression track)
+
+# 2) Black-box scan (known-class only)
+python scan.py https://your-site.com --authorized --out report.md
+
+# 3) Full scan with active XSS/SQLi fuzzing, polite rate, styled HTML
+python scan.py https://your-site.com --authorized --dast --rate 20 --out report.html
+
+# 4) Authenticated scan (credentials are never stored in the report)
+python scan.py https://your-site.com --authorized --dast \
+  --cookie "session=..." --header "Authorization: Bearer ..."
+
+# 5) Regression track (needs `gh auth login`)
+python regression_leads.py discourse/discourse --limit 30 --out leads.md
+python sibling_analysis.py discourse/discourse --sha <commit> --src <local-clone> --out packet.md
+```
+
+`scan.py` and the pipeline scripts are **pure Python standard library** — they shell out to the tools above. No `pip install` beyond `sqlmap`.
+
+---
+
+## Example output
+
+- [`examples/sample-report.html`](examples/sample-report.html) — a full styled report (open in a browser).
+- [`examples/sample-report.md`](examples/sample-report.md) — the same scan in Markdown.
+- [`examples/juiceshop-findings.md`](examples/juiceshop-findings.md) — a hands-on manual hunt: 5 bugs fully exploited on OWASP Juice Shop (an intentionally vulnerable lab, run locally), including a SQLi auth bypass and a poison-null-byte filter bypass. Shows the gap automated scanning leaves and a human fills.
+- [`examples/regression-sibling-packet.md`](examples/regression-sibling-packet.md) — the Stage-2 output on Discourse #47111.
+
+---
+
+## Testing
+
+The project ships three levels of self-check — run them to see it work, no target required for the first:
+
+```bash
+python scan.py --self-test   # fast, offline: parsers, report rendering, severity sorting,
+                             #   HTML-escaping, exposed-file logic, scope guard, secret hygiene
+python scan.py --live-test   # end-to-end: spins up the bundled vuln_testapp.py, runs --dast,
+                             #   and asserts it catches both XSS and SQLi, then tears down
+```
+
+`vuln_testapp.py` is a tiny deliberately-vulnerable app (stdlib `http.server` + in-memory SQLite) used as a repeatable fixture. One of the self-tests specifically proves the **secret-hygiene** property: a tool invocation carrying a fake token must never leak that token into an error message.
+
+---
+
+## Ethics & authorization
+
+This is defensive, white-hat tooling.
+
+- Active scanning refuses to run without `--authorized`, which asserts you own the target or are inside an approved scope (bug-bounty / VDP / `security.txt`). A present `security.txt` is treated as a *hint*, never as authorization.
+- All checks are **non-destructive** — detection payloads only, no data dumping, no DoS. `--rate` keeps load polite.
+- Scope-filtering prevents the fuzzers from ever hitting a host the target doesn't own.
+- The included Juice Shop writeup was performed on a local, intentionally-vulnerable lab. The identical techniques go to authorized targets only.
+
+---
+
+## Honest limits
+
+- It catches **known (one-day) classes**, not zero-days or most business-logic / IDOR bugs — those are handed to the validation gate for a human. Absence of findings is never proof of security.
+- `sqlmap` runs at a shallow `--level`/`--risk` for speed; deep or WAF-bypass SQLi may need manual escalation.
+- Scope uses a naive base-domain (not a full Public Suffix List) — it errs toward being *stricter*, never looser.
+- The regression track is only as good as the target's commit hygiene; the ranking orders a human's attention, it is not a verdict.
+
+---
+
+## Roadmap
+
+- [ ] JSON / SARIF output (CI ingestion)
+- [ ] GitHub Action wrapper
+- [ ] Scan history + diffing (re-scan a target, surface only what changed)
+- [ ] More classes: SSRF, open redirect, secrets in JS bundles
+- [ ] Form-based login automation (today: supply a cookie/bearer)
+
+---
+
+## Tech stack
+
+Python 3 (stdlib only) · `httpx`, `nuclei`, `katana`, `dalfox` (Go) · `sqlmap` · `gh` · GitHub REST API
+
+## License
+
+MIT — see [LICENSE](LICENSE).

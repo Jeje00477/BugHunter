@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""BugHunter scan: link -> vulnerability report (black-box MVP).
+
+Give it a URL; it runs authorized, non-destructive checks for high-signal KNOWN
+vulnerability classes and writes an HONEST report. It does NOT claim to find
+everything -- zero-days and most business-logic/IDOR bugs need a human -- it
+catches the one-day classes a startup must not ship, and clearly flags what
+still needs manual review.
+
+This encodes the project's hard-won rules (see CHECKLIST.md):
+- Authorization gate: no active scanning without --authorized (you asserting the
+  target is yours / in-scope). security.txt is fetched as a hint, never as proof.
+- Honest output: findings are CONFIRMED (tool-verified) vs NEEDS-MANUAL (leads)
+  vs NOTHING-FOUND. Absence of findings is never claimed as proof of safety.
+- Wraps existing tools (httpx, nuclei) + direct HTTP checks. The complex/logic
+  hunt is emitted as a Claude-reasoning packet, not faked by the scanner.
+
+Usage:
+  python scan.py https://example.com --authorized [--out report.md] [--deep]
+  python scan.py --self-test
+"""
+import argparse
+import hashlib
+import html as _html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import date
+from urllib.parse import urlparse
+
+GOBIN = "C:/Users/jeje/go/bin"
+SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
+SEV_COLORS = {"critical": "#b00020", "high": "#e03131", "medium": "#f08c00",
+              "low": "#868e96", "info": "#adb5bd"}
+
+# Authenticated-scan session. Set from CLI; NEVER printed, logged, or written to a report.
+# Only a 12-char hash of it ever surfaces (see _session_fingerprint).
+AUTH = {"cookie": "", "header": ""}
+
+
+def _auth_headers():
+    """[(name, value)] for the configured auth -- used to build -H args for every tool."""
+    hs = []
+    if AUTH["cookie"]:
+        hs.append(("Cookie", AUTH["cookie"]))
+    if AUTH["header"]:
+        name, _, val = AUTH["header"].partition(":")
+        if name.strip():
+            hs.append((name.strip(), val.strip()))
+    return hs
+
+
+def _header_args():
+    """`-H "Name: value"` pairs accepted by curl, httpx, katana and dalfox alike."""
+    args = []
+    for n, v in _auth_headers():
+        args += ["-H", "%s: %s" % (n, v)]
+    return args
+
+
+def _sqlmap_auth():
+    args = []
+    if AUTH["cookie"]:
+        args.append("--cookie=%s" % AUTH["cookie"])
+    if AUTH["header"]:
+        args += ["-H", AUTH["header"]]
+    return args
+
+
+def _session_fingerprint():
+    """Short, non-reversible tag for the auth session, safe to show in a report."""
+    if not (AUTH["cookie"] or AUTH["header"]):
+        return ""
+    raw = ("%s|%s" % (AUTH["cookie"], AUTH["header"])).encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+# Politeness: max requests/second applied to every tool + our own probes, so a scan
+# never hammers a customer's production.
+RATE = {"rps": 20}
+
+
+def _rl_args():
+    return ["-rl", str(RATE["rps"])]          # httpx / nuclei / katana share this flag
+
+
+def _delay_ms():
+    return max(1, int(1000 / RATE["rps"]))    # dalfox --delay (milliseconds)
+
+
+def _delay_s():
+    return 1.0 / RATE["rps"]                   # sqlmap --delay (seconds) + our probe throttle
+
+
+def _dalfox_workers():
+    # dalfox sends hundreds of payloads; a per-request --delay explodes runtime, so we
+    # throttle via concurrency instead. shortcut: worker count ~= rps, not strict req/s.
+    return max(1, min(100, RATE["rps"]))
+
+
+def _base_domain(host):
+    h = (host or "").lower()
+    return h[4:] if h.startswith("www.") else h
+
+
+def _in_scope(u, base):
+    """True only if u's host is the target's base domain or a subdomain of it.
+    Blocks fuzzing a third-party host the crawler wandered onto (safety + authorization)."""
+    h = (urlparse(u).hostname or "").lower()
+    return bool(base) and (h == base or h.endswith("." + base))
+
+# sensitive paths to probe (GET only, non-destructive); marker = telltale in body
+# (path, marker). marker=None means "validate with ENV_RE" (a dotenv KEY=VALUE line).
+# security.txt is intentionally NOT here: its presence is good practice, not a vuln.
+EXPOSED = [
+    ("/.git/HEAD", "ref: refs/"),
+    ("/.env", None),
+    ("/server-status", "Apache Server Status"),
+    ("/.DS_Store", "Bud1"),
+    ("/phpinfo.php", "PHP Version"),
+    ("/wp-config.php.bak", "DB_PASSWORD"),
+    ("/.svn/entries", "svn:"),
+    ("/backup.zip", "PK\x03\x04"),
+]
+ENV_RE = re.compile(r"(?m)^[A-Z][A-Z0-9_]{2,}=")  # a real dotenv assignment line
+SEC_HEADERS = {
+    "content-security-policy": "CSP (reduces XSS impact)",
+    "strict-transport-security": "HSTS (forces HTTPS)",
+    "x-frame-options": "clickjacking protection",
+    "x-content-type-options": "MIME-sniff protection",
+}
+SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+
+def run(cmd, timeout=120):
+    """Shell out; return stdout (utf-8, lossy). Never raises on tool error."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+        return r.stdout or ""
+    except subprocess.TimeoutExpired:
+        return "__ERR__ timeout"
+    except FileNotFoundError:
+        return "__ERR__ tool not found"
+    except OSError as e:
+        # never echo cmd: it may carry an auth cookie/token
+        return "__ERR__ %s" % e.__class__.__name__
+
+
+def http_probe(url, path=""):
+    """GET url+path via curl. Return (status:int, headers:str, body:str)."""
+    time.sleep(_delay_s())  # politeness throttle on our own probes
+    target = url.rstrip("/") + path
+    headers = run(["curl", "-sS", "-m", "12", "-D", "-", "-o", "-",
+                   "-A", "BugHunter-scan"] + _header_args() + [target], timeout=20)
+    code = run(["curl", "-sS", "-m", "12", "-o", "/dev/null", "-w", "%{http_code}",
+                "-A", "BugHunter-scan"] + _header_args() + [target], timeout=20).strip()
+    try:
+        code = int(code)
+    except ValueError:
+        code = 0
+    split = headers.split("\r\n\r\n", 1) if "\r\n\r\n" in headers else headers.split("\n\n", 1)
+    hdr = split[0]
+    body = split[1] if len(split) > 1 else ""
+    return code, hdr, body
+
+
+def check_authorization(url):
+    """security.txt presence is a HINT the target invites testing -- never proof."""
+    code, _, body = http_probe(url, "/.well-known/security.txt")
+    return code == 200 and "contact" in body.lower()
+
+
+def fingerprint(url):
+    out = run([GOBIN + "/httpx.exe", "-silent", "-title", "-tech-detect",
+               "-status-code", "-no-color"] + _rl_args() + _header_args() + ["-u", url], timeout=60)
+    return out.strip() or "(httpx unavailable or no response)"
+
+
+def _exposed_hit(path, marker, code, body, bogus_code, bogus_body):
+    """Decide if a probe is a real exposed-file hit. Pure, so it's unit-tested offline."""
+    if code != 200 or not body:
+        return None
+    if code == bogus_code and body == bogus_body:
+        return None  # catch-all: server returns its generic page for a path that can't exist
+    if marker is None:
+        if not ENV_RE.search(body):
+            return None
+        detail = "HTTP 200 and body has dotenv KEY=VALUE lines"
+    else:
+        if marker.lower() not in body.lower():
+            return None
+        detail = "HTTP 200 and content matched %r" % marker
+    return {"severity": "high", "name": "Exposed sensitive file %s" % path,
+            "detail": detail, "confirmed": True}
+
+
+def scan_exposed(url):
+    """Probe sensitive paths. Confirmed only when the body carries the telltale marker AND
+    the server isn't just serving its generic page for every path (catch-all 404-as-200)."""
+    bogus_code, _, bogus_body = http_probe(url, "/bughunter-no-such-path-9183x")
+    hits = []
+    for path, marker in EXPOSED:
+        code, _, body = http_probe(url, path)
+        hit = _exposed_hit(path, marker, code, body, bogus_code, bogus_body)
+        if hit:
+            hits.append(hit)
+    return hits
+
+
+def scan_headers(url):
+    code, hdr, _ = http_probe(url)
+    if not code:
+        return []
+    low = hdr.lower()
+    missing = [desc for h, desc in SEC_HEADERS.items() if h not in low]
+    if not missing:
+        return []
+    return [{"severity": "low", "name": "Missing security headers",
+             "detail": "; ".join(missing), "confirmed": True}]
+
+
+def _cookie_findings(hdr):
+    """Flag Set-Cookie headers missing Secure/HttpOnly (session-theft / XSS-cookie risk)."""
+    hits = []
+    for line in hdr.splitlines():
+        if not line.lower().startswith("set-cookie:"):
+            continue
+        low = line.lower()
+        missing = [f for f in ("secure", "httponly") if f not in low]
+        if missing:
+            name = line.split(":", 1)[1].split("=", 1)[0].strip()
+            hits.append({"severity": "low", "name": "Cookie missing %s" % "+".join(missing),
+                         "detail": "cookie '%s'" % name, "confirmed": True})
+    return hits
+
+
+def scan_cookies(url):
+    _, hdr, _ = http_probe(url)
+    return _cookie_findings(hdr)
+
+
+def _cors_finding(hdr):
+    """Reflecting an arbitrary Origin AND allowing credentials = exploitable CORS."""
+    low = hdr.lower()
+    if ("access-control-allow-origin: https://evil.example" in low
+            and "access-control-allow-credentials: true" in low):
+        return [{"severity": "high", "name": "CORS misconfig (reflected Origin + credentials)",
+                 "detail": "ACAO reflects an arbitrary Origin with credentials allowed",
+                 "confirmed": True}]
+    return []
+
+
+def scan_cors(url):
+    out = run(["curl", "-sS", "-m", "12", "-D", "-", "-o", "/dev/null",
+               "-H", "Origin: https://evil.example", "-A", "BugHunter-scan"]
+              + _header_args() + [url.rstrip("/")], timeout=20)
+    return _cors_finding(out)
+
+
+def _parse_nuclei_jsonl(out):
+    """Parse nuclei -jsonl output into findings (shared by the scan + dast stages)."""
+    findings = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        info = d.get("info", {})
+        findings.append({"severity": (info.get("severity") or "info").lower(),
+                         "name": info.get("name") or d.get("template-id", "nuclei"),
+                         "detail": d.get("matched-at") or d.get("host", ""),
+                         "confirmed": True})
+    return findings
+
+
+def scan_nuclei(url, deep):
+    tags = "exposures,misconfiguration,default-logins,takeover"
+    if deep:
+        tags += ",cve"
+    out = run([GOBIN + "/nuclei.exe", "-u", url, "-silent", "-jsonl",
+               "-severity", "low,medium,high,critical", "-tags", tags,
+               "-no-color"] + _rl_args(), timeout=300)
+    if out.startswith("__ERR__"):
+        return [], out
+    return _parse_nuclei_jsonl(out), None
+
+
+def collect_urls(url, timeout=180):
+    """Crawl the live site for in-scope URLs carrying query params (the fuzz candidates)."""
+    base = _base_domain(urlparse(url).hostname or "")
+    out = run([GOBIN + "/katana.exe", "-u", url, "-silent", "-d", "2",
+               "-jc", "-f", "qurl", "-no-color"] + _rl_args() + _header_args(), timeout=timeout)
+    if out.startswith("__ERR__"):
+        return []
+    seen, urls = set(), []
+    for line in out.splitlines():
+        line = line.strip()
+        if "=" in line and line not in seen and _in_scope(line, base):
+            seen.add(line)
+            urls.append(line)
+    return urls
+
+
+def _parse_dalfox(out):
+    """dalfox (--format plain) prints a [POC] line per confirmed XSS -- those are findings."""
+    hits = []
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("[POC]"):
+            hits.append({"severity": "high", "name": "Reflected XSS (dalfox)",
+                         "detail": line[:300], "confirmed": True})
+    return hits
+
+
+def _parse_sqlmap(out):
+    """sqlmap announces a confirmed injection with this phrase; grab the Parameter line(s)."""
+    if "identified the following injection point" not in out:
+        return []
+    params = [l.strip() for l in out.splitlines() if l.strip().startswith("Parameter:")]
+    return [{"severity": "high", "name": "SQL injection (sqlmap)",
+             "detail": "; ".join(params) or "confirmed injection point", "confirmed": True}]
+
+
+def scan_dast(url):
+    """ACTIVE fuzzing (gated by --authorized): crawl params, then dalfox (reflected XSS)
+    + sqlmap (SQLi). Sends probe payloads; detection only, no data dumping.
+    (nuclei -dast was dropped: it loaded templates but did not fuzz query params here.)"""
+    urls = collect_urls(url)[:25]  # shortcut: cap 25 URLs; raise if a bigger app needs deeper fuzz
+    if not urls:
+        return [], "no parameterized URLs found to fuzz (nothing to DAST)"
+    fd, path = tempfile.mkstemp(suffix=".txt", text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(urls))
+        findings = []
+        dfx = run([GOBIN + "/dalfox.exe", "file", path, "--format", "plain",
+                   "--no-color", "--no-spinner", "--worker", str(_dalfox_workers())]
+                  + _header_args(), timeout=600)
+        if not dfx.startswith("__ERR__"):
+            findings += _parse_dalfox(dfx)
+        smap = run([SQLMAP, "-m", path, "--batch", "--smart", "--level=1",
+                    "--risk=1", "--random-agent", "--disable-coloring",
+                    "--flush-session", "--delay=%s" % _delay_s()] + _sqlmap_auth(), timeout=900)
+        if not smap.startswith("__ERR__"):
+            findings += _parse_sqlmap(smap)
+        return findings, "fuzzed %d parameterized URL(s) (dalfox XSS + sqlmap SQLi)" % len(urls)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def claude_packet(url, fp):
+    """The complex/logic hunt the scanner CANNOT do -- handed to a human/Claude, with a
+    validation gate so a 'smell' is never written up as a bug (prove-it-or-drop-it)."""
+    return (
+        "## Manual review + validation gate for %s\n"
+        "_The scanner auto-covers known high-signal classes. The classes below need human "
+        "judgement. Before calling ANY candidate a bug, pass this gate -- one NO = drop it:_\n\n"
+        "Recon:\n```\n%s\n```\n\n"
+        "**Validation gate (all must be YES):**\n"
+        "1. Exploitable RIGHT NOW -- can every step be written as a real HTTP request?\n"
+        "2. Harms a real user who took no unusual action (not 'an admin can do X')?\n"
+        "3. Impact is concrete (money / PII / account takeover / RCE), not 'technically possible'?\n"
+        "4. Root cause is in an in-scope, production asset?\n"
+        "5. Checked it is not a known/accepted duplicate (disclosed reports, changelog, docs)?\n"
+        "6. NOT on the never-submit list (missing headers alone, SPF/DMARC, self-XSS, "
+        "open-redirect alone, SSRF DNS-only, CORS wildcard with no credentialed secret)?\n\n"
+        "**Manual classes to work:**\n"
+        "- **Access control / IDOR:** every ID-addressable resource -- can you read/edit "
+        "another user's object by changing an id? (confirm per-object authz)\n"
+        "- **Auth / session:** password reset & email-change takeover, token reuse, "
+        "JWT alg/claims, OAuth redirect/linking.\n"
+        "- **Business logic:** price/coupon/quantity abuse, negative values, race conditions, "
+        "workflow skips.\n"
+        "- **Injection reachability:** reflected params -> XSS/SQLi/SSRF where a real "
+        "attacker-controlled sink is reachable (not just a smell).\n"
+        "- **Outside the box:** forgotten/dev/staging hosts, old employee or test accounts "
+        "still active, secrets in JS bundles or the org's public repos.\n"
+    ) % (url, fp)
+
+
+FIXES = [
+    ("exposed sensitive file", "Remove it from the web root or block it at the server; rotate any secret it leaked."),
+    ("missing security headers", "Set the missing headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options) at the server/app."),
+    ("cookie missing", "Add the Secure and HttpOnly flags (and SameSite) to session cookies."),
+    ("cors misconfig", "Allowlist exact trusted origins; never reflect an arbitrary Origin together with credentials."),
+    ("reflected xss", "Context-encode all user input on output and add a strict Content-Security-Policy."),
+    ("sql injection", "Use parameterized queries / prepared statements; never concatenate input into SQL."),
+]
+
+
+FIXES_FALLBACK = "Confirm the finding, then remediate per its class (see OWASP guidance)."
+
+
+def _fix_for(name):
+    low = name.lower()
+    for key, fix in FIXES:
+        if key in low:
+            return fix
+    return FIXES_FALLBACK
+
+
+def build_report(url, fp, findings, nuclei_err, deep, dast_note=None):
+    findings = sorted(findings, key=lambda f: SEV_ORDER.get(f["severity"], 9))
+    confirmed = [f for f in findings if f.get("confirmed")]
+    out = [
+        "# Vulnerability scan: %s" % url,
+        "_%s - BugHunter scan (black-box, known-class MVP)_\n" % date.today().isoformat(),
+        "> **Honest scope:** this checks KNOWN high-signal classes (exposed files, "
+        "misconfig, missing controls, known CVEs, takeover). It does NOT find zero-days "
+        "or most logic/IDOR bugs -- those need the manual packet below. **No findings is "
+        "NOT proof the site is secure.**\n",
+        "## Fingerprint",
+        "```\n%s\n```\n" % fp,
+        "## Confirmed findings (%d)" % len(confirmed),
+    ]
+    sf = _session_fingerprint()
+    if sf:
+        out.insert(3, "_Authenticated scan — session %s "
+                      "(credentials are not stored in this report)._\n" % sf)
+    if confirmed:
+        for f in confirmed:
+            out.append("- **[%s] %s** - %s" % (f["severity"].upper(), f["name"], f["detail"]))
+            out.append("  - _Fix:_ %s" % _fix_for(f["name"]))
+    else:
+        out.append("_None of the automated known-class checks fired. Do the manual packet "
+                   "before concluding anything._")
+    if nuclei_err:
+        out.append("\n_(nuclei did not run: %s)_" % nuclei_err.replace("__ERR__", "").strip())
+    if dast_note:
+        out.append("\n_DAST fuzzing: %s._" % dast_note)
+    out.append("\n" + claude_packet(url, fp))
+    return "\n".join(out)
+
+
+def _badge(sev):
+    c = SEV_COLORS.get(sev, "#adb5bd")
+    return '<span class="badge" style="background:%s">%s</span>' % (c, _html.escape(sev.upper()))
+
+
+HTML_TMPL = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security scan — %(url)s</title>
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box}
+body{font:15px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a;
+ background:#f6f7f9;margin:0;padding:32px}
+.wrap{max-width:900px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:14px;
+ overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+header{padding:24px 28px;border-bottom:1px solid #eef0f2}
+header h1{margin:0;font-size:20px}
+header .sub{color:#6b7280;font-size:13px;margin-top:4px}
+.scope{margin:0;padding:12px 28px;background:#fff7ed;color:#9a3412;font-size:13px;border-bottom:1px solid #fde4cf}
+section{padding:20px 28px;border-bottom:1px solid #f1f3f5}
+h2{font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;margin:0 0 12px}
+.badge{display:inline-block;color:#fff;font-size:11px;font-weight:700;padding:2px 8px;
+ border-radius:999px;letter-spacing:.03em}
+.summary .badge{margin-right:6px}
+table{width:100%%;border-collapse:collapse;font-size:14px}
+th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#9ca3af;padding:0 8px 8px;border-bottom:1px solid #e5e7eb}
+td{padding:10px 8px;border-top:1px solid #f1f3f5;vertical-align:top}
+td.detail{color:#374151;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+td.fix{color:#1f7a3d;font-size:13px}
+tr td:first-child{white-space:nowrap;width:78px}
+pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:auto;font-size:12px;
+ font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+details pre{background:#f8fafc;color:#1f2937;border:1px solid #e5e7eb}
+summary{cursor:pointer;font-weight:600}
+.muted{color:#9ca3af}
+footer{padding:16px 28px;color:#9ca3af;font-size:12px}
+</style></head>
+<body><div class="wrap">
+<header><h1>Vulnerability scan report</h1>
+<div class="sub">%(url)s &middot; %(date)s &middot; BugHunter (black-box, known-class)</div></header>
+<p class="scope"><strong>Honest scope:</strong> checks KNOWN high-signal classes (exposed files,
+ misconfig, known CVEs, takeover, insecure headers/cookies, CORS, plus XSS/SQLi with <code>--dast</code>).
+ It does NOT find zero-days or most logic/IDOR bugs. <strong>No findings here is NOT proof the site is secure.</strong></p>
+%(session)s<section class="summary"><h2>Summary</h2>%(summary)s %(notes)s</section>
+<section><h2>Fingerprint</h2><pre>%(fp)s</pre></section>
+<section><h2>Confirmed findings (%(count)d)</h2>
+<table><thead><tr><th>Severity</th><th>Finding</th><th>Detail</th><th>Fix</th></tr></thead>%(rows)s</table></section>
+<section><h2>Manual review needed (what a scanner can't do)</h2>
+<details><summary>Show reviewer checklist</summary><pre>%(packet)s</pre></details></section>
+<footer>Generated by BugHunter. Authorized, non-destructive scan. Absence of findings &ne; secure.</footer>
+</div></body></html>"""
+
+
+def build_html_report(url, fp, findings, nuclei_err, deep, dast_note=None):
+    findings = sorted(findings, key=lambda f: SEV_ORDER.get(f["severity"], 9))
+    confirmed = [f for f in findings if f.get("confirmed")]
+    counts = {}
+    for f in confirmed:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    summary = " ".join("%s&nbsp;%d" % (_badge(s), counts[s])
+                       for s in sorted(counts, key=lambda s: SEV_ORDER.get(s, 9)))
+    summary = summary or '<span class="muted">No automated findings fired.</span>'
+    rows = ""
+    for f in confirmed:
+        rows += "<tr><td>%s</td><td>%s</td><td class='detail'>%s</td><td class='fix'>%s</td></tr>" % (
+            _badge(f["severity"]), _html.escape(f["name"]), _html.escape(str(f["detail"])),
+            _html.escape(_fix_for(f["name"])))
+    if not rows:
+        rows = ("<tr><td colspan='4' class='muted'>None of the automated known-class checks "
+                "fired. Do the manual review below before concluding anything.</td></tr>")
+    notes = []
+    if nuclei_err:
+        notes.append("nuclei did not run: %s" % nuclei_err.replace("__ERR__", "").strip())
+    if dast_note:
+        notes.append("DAST: %s" % dast_note)
+    notes_html = ('<p class="muted">%s</p>' % _html.escape(" · ".join(notes))) if notes else ""
+    sf = _session_fingerprint()
+    session_html = ('<p class="scope" style="background:#eff6ff;color:#1e40af;border-color:#dbeafe">'
+                    'Authenticated scan &middot; session %s &middot; credentials not stored.</p>'
+                    % _html.escape(sf)) if sf else ""
+    return HTML_TMPL % {"url": _html.escape(url), "date": date.today().isoformat(),
+                        "summary": summary, "notes": notes_html, "fp": _html.escape(fp),
+                        "count": len(confirmed), "rows": rows, "session": session_html,
+                        "packet": _html.escape(claude_packet(url, fp))}
+
+
+def scan(url, deep, dast=False):
+    fp = fingerprint(url)
+    findings = scan_exposed(url) + scan_headers(url) + scan_cookies(url) + scan_cors(url)
+    nuclei_findings, nuclei_err = scan_nuclei(url, deep)
+    findings += nuclei_findings
+    dast_note = None
+    if dast:
+        dast_findings, dast_note = scan_dast(url)
+        findings += dast_findings
+    return (url, fp, findings, nuclei_err, deep, dast_note)
+
+
+def self_test():
+    # severity ordering + honest empty-state
+    rep = build_report("http://x", "fp", [], None, False)
+    assert "No findings is NOT proof" in rep
+    assert "None of the automated" in rep
+    # confirmed finding renders, sorted critical-first
+    fs = [{"severity": "low", "name": "L", "detail": "d", "confirmed": True},
+          {"severity": "critical", "name": "C", "detail": "d", "confirmed": True}]
+    rep = build_report("http://x", "fp", fs, None, False)
+    assert rep.index("[CRITICAL]") < rep.index("[LOW]"), "not severity-sorted"
+    assert "Confirmed findings (2)" in rep
+    # exposed-file logic (honesty-critical: no false positives)
+    assert _exposed_hit("/.env", None, 200, "SECRET_KEY=abcd\nDB_HOST=db\n", 404, "nf")
+    assert _exposed_hit("/.env", None, 200, '<a href="x">no env here</a>', 404, "x") is None
+    assert _exposed_hit("/.env", None, 200, "KEY_X=1", 200, "KEY_X=1") is None  # catch-all == bogus
+    assert _exposed_hit("/.git/HEAD", "ref: refs/", 200, "ref: refs/heads/main\n", 404, "nf")
+    assert _exposed_hit("/.git/HEAD", "ref: refs/", 404, "", 404, "") is None
+    # packet carries the manual classes AND the validation gate
+    assert "IDOR" in claude_packet("http://x", "fp")
+    assert "Validation gate" in claude_packet("http://x", "fp")
+    # remediation map: known classes get a concrete fix, unknown gets the fallback
+    assert "parameterized" in _fix_for("SQL injection (sqlmap)").lower()
+    assert "csp" in _fix_for("Missing security headers").lower()
+    assert _fix_for("some novel nuclei finding") == FIXES_FALLBACK
+    # nuclei jsonl parser: severity + confirmed
+    nf = _parse_nuclei_jsonl('{"info":{"severity":"high","name":"X"},"matched-at":"http://x/?a=1"}')
+    assert nf and nf[0]["severity"] == "high" and nf[0]["confirmed"]
+    # dalfox parser: only [POC] lines become confirmed XSS
+    assert _parse_dalfox("[POC][G][GET] http://x/?q=<svg>")[0]["name"].startswith("Reflected XSS")
+    assert _parse_dalfox("[INFO] scanning...\nnothing found") == []
+    # sqlmap parser: confirmed only when the injection-point phrase is present
+    sq = _parse_sqlmap("sqlmap identified the following injection point(s)\nParameter: id (GET)")
+    assert sq and sq[0]["name"].startswith("SQL injection") and "id" in sq[0]["detail"]
+    assert _parse_sqlmap("all tested parameters do not appear to be injectable") == []
+    # dast note surfaces in the report
+    rep = build_report("http://x", "fp", [], None, False, "fuzzed 3 parameterized URL(s)")
+    assert "DAST fuzzing: fuzzed 3" in rep
+    # cookie flags: missing Secure/HttpOnly -> finding; both present -> none
+    assert _cookie_findings("Set-Cookie: sid=abc; Path=/")[0]["severity"] == "low"
+    assert _cookie_findings("Set-Cookie: sid=abc; Secure; HttpOnly") == []
+    # CORS: reflected arbitrary origin + credentials -> high; same-origin only -> none
+    assert _cors_finding("Access-Control-Allow-Origin: https://evil.example\r\n"
+                         "Access-Control-Allow-Credentials: true")[0]["severity"] == "high"
+    assert _cors_finding("Access-Control-Allow-Origin: https://self.example") == []
+    # html report: renders and ESCAPES finding detail (our own report must not be XSS-able)
+    h = build_html_report("http://x", "fp",
+                          [{"severity": "high", "name": "XSS", "detail": "<img src=x>", "confirmed": True}],
+                          None, False)
+    assert "<!DOCTYPE html>" in h and ">HIGH<" in h
+    assert "&lt;img src=x&gt;" in h and "<img src=x>" not in h, "finding detail not HTML-escaped"
+    # auth plumbing + secret hygiene (token must never leak)
+    AUTH["cookie"] = "sid=SECRETVAL"
+    AUTH["header"] = "Authorization: Bearer TKN"
+    try:
+        hs = dict(_auth_headers())
+        assert hs.get("Cookie") == "sid=SECRETVAL" and hs.get("Authorization") == "Bearer TKN"
+        assert len(_session_fingerprint()) == 12
+        rep = build_report("http://x", "fp", [], None, False)
+        assert "session %s" % _session_fingerprint() in rep and "SECRETVAL" not in rep
+        # run() must never echo the command (which carries the secret) in its error text
+        err = run(["bughunter-nonexistent-binary-xyz", "--cookie=sid=SECRETVAL"], timeout=5)
+        assert err.startswith("__ERR__") and "SECRETVAL" not in err, "run() leaked a secret"
+    finally:
+        AUTH["cookie"] = ""
+        AUTH["header"] = ""
+    assert _session_fingerprint() == ""
+    # scope guard: same host / subdomain in; third-party out
+    assert _in_scope("https://www.example.com/a?x=1", "example.com")
+    assert _in_scope("https://api.example.com/a?x=1", "example.com")
+    assert not _in_scope("https://evil.com/a?x=1", "example.com")
+    assert not _in_scope("https://example.com.evil.com/a", "example.com")
+    assert _base_domain("www.example.com") == "example.com" and _base_domain("shop.acme.io") == "shop.acme.io"
+    # rate -> delays
+    assert _delay_ms() >= 1 and _delay_s() > 0 and _rl_args() == ["-rl", str(RATE["rps"])]
+    assert 1 <= _dalfox_workers() <= 100
+    print("self-test OK")
+
+
+def live_test():
+    """End-to-end: spin up the bundled vuln app, run a --dast scan, assert it caught
+    both XSS and SQLi, then tear down. Proves the whole active chain actually works."""
+    import time
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vuln_testapp.py")
+    port = 8899
+    proc = subprocess.Popen([sys.executable, fixture, str(port)])
+    try:
+        time.sleep(2)
+        _, _, findings, _, _, _ = scan("http://127.0.0.1:%d" % port, deep=False, dast=True)
+        names = [f["name"] for f in findings]
+        assert any("Reflected XSS" in n for n in names), "live-test FAILED: DAST missed XSS"
+        assert any("SQL injection" in n for n in names), "live-test FAILED: DAST missed SQLi"
+        print("live-test OK (XSS + SQLi both caught end-to-end)")
+    finally:
+        proc.terminate()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("url", nargs="?")
+    ap.add_argument("--authorized", action="store_true",
+                    help="assert you own / are in-scope for the target (required to scan)")
+    ap.add_argument("--deep", action="store_true", help="also run CVE templates (slower)")
+    ap.add_argument("--dast", action="store_true",
+                    help="active fuzzing: crawl params + dalfox (XSS) + sqlmap (SQLi) "
+                         "(slow, sends non-destructive payloads; needs --authorized)")
+    ap.add_argument("--rate", type=int, default=20,
+                    help="max requests/second sent to the target (default 20, polite for prod)")
+    ap.add_argument("--cookie", default="",
+                    help="Cookie header for authenticated scanning (never stored/printed)")
+    ap.add_argument("--header", default="",
+                    help="extra request header, e.g. 'Authorization: Bearer <token>' (never stored/printed)")
+    ap.add_argument("--out")
+    ap.add_argument("--self-test", action="store_true", help="fast offline unit checks")
+    ap.add_argument("--live-test", action="store_true",
+                    help="end-to-end check against the bundled local vuln app")
+    args = ap.parse_args()
+
+    if args.self_test:
+        self_test()
+        return
+    if args.live_test:
+        live_test()
+        return
+    if not args.url:
+        ap.error("url is required (or --self-test)")
+    if not args.authorized:
+        print("REFUSED: active scanning needs --authorized (you must own or be in "
+              "program/VDP scope for %s)." % args.url)
+        print("Hint: security.txt present = %s (a hint, not authorization)."
+              % check_authorization(args.url))
+        sys.exit(2)
+
+    AUTH["cookie"] = args.cookie
+    AUTH["header"] = args.header
+    if args.rate > 0:
+        RATE["rps"] = args.rate
+    result = scan(args.url, args.deep, args.dast)
+    if args.out and args.out.lower().endswith((".html", ".htm")):
+        report = build_html_report(*result)
+    else:
+        report = build_report(*result)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(report)
+        print("wrote report -> %s" % args.out)
+    else:
+        print(report)
+
+
+if __name__ == "__main__":
+    main()

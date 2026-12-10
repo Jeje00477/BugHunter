@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Session scratch / raw working outputs — kept locally, not part of the published repo.
+# (Curated copies live under examples/.)
+/leads-discourse.md
+/leads-wpjm.md
+/sib-47220.md
+/sib-47121.md
+/sib-46822.md
+/sibling-47111.md
+/nuclei-juiceshop.txt
+/report-ginandjuice.md
+/report-vulnweb.md
+/report-juiceshop.md
+/juiceshop-findings.md
+/sample-report.html
+
+# Scan output written by the tool at the repo root (examples/ is committed instead)
+/report.md
+/report.html

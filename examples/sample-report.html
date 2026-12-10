@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security scan — http://127.0.0.1:8899</title>
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box}
+body{font:15px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1a1a1a;
+ background:#f6f7f9;margin:0;padding:32px}
+.wrap{max-width:900px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:14px;
+ overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+header{padding:24px 28px;border-bottom:1px solid #eef0f2}
+header h1{margin:0;font-size:20px}
+header .sub{color:#6b7280;font-size:13px;margin-top:4px}
+.scope{margin:0;padding:12px 28px;background:#fff7ed;color:#9a3412;font-size:13px;border-bottom:1px solid #fde4cf}
+section{padding:20px 28px;border-bottom:1px solid #f1f3f5}
+h2{font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;margin:0 0 12px}
+.badge{display:inline-block;color:#fff;font-size:11px;font-weight:700;padding:2px 8px;
+ border-radius:999px;letter-spacing:.03em}
+.summary .badge{margin-right:6px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#9ca3af;padding:0 8px 8px;border-bottom:1px solid #e5e7eb}
+td{padding:10px 8px;border-top:1px solid #f1f3f5;vertical-align:top}
+td.detail{color:#374151;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
+td.fix{color:#1f7a3d;font-size:13px}
+tr td:first-child{white-space:nowrap;width:78px}
+pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:auto;font-size:12px;
+ font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+details pre{background:#f8fafc;color:#1f2937;border:1px solid #e5e7eb}
+summary{cursor:pointer;font-weight:600}
+.muted{color:#9ca3af}
+footer{padding:16px 28px;color:#9ca3af;font-size:12px}
+</style></head>
+<body><div class="wrap">
+<header><h1>Vulnerability scan report</h1>
+<div class="sub">http://127.0.0.1:8899 &middot; 2026-12-10 &middot; BugHunter (black-box, known-class)</div></header>
+<p class="scope"><strong>Honest scope:</strong> checks KNOWN high-signal classes (exposed files,
+ misconfig, known CVEs, takeover, insecure headers/cookies, CORS, plus XSS/SQLi with <code>--dast</code>).
+ It does NOT find zero-days or most logic/IDOR bugs. <strong>No findings here is NOT proof the site is secure.</strong></p>
+<section class="summary"><h2>Summary</h2><span class="badge" style="background:#e03131">HIGH</span>&nbsp;2 <span class="badge" style="background:#868e96">LOW</span>&nbsp;1 <p class="muted">DAST: fuzzed 2 parameterized URL(s) (dalfox XSS + sqlmap SQLi)</p></section>
+<section><h2>Fingerprint</h2><pre>http://127.0.0.1:8899 [200] [Python:3.13.0]</pre></section>
+<section><h2>Confirmed findings (3)</h2>
+<table><thead><tr><th>Severity</th><th>Finding</th><th>Detail</th><th>Fix</th></tr></thead><tr><td><span class="badge" style="background:#e03131">HIGH</span></td><td>Reflected XSS (dalfox)</td><td class='detail'>[POC][V][GET][inHTML-URL] http://127.0.0.1:8899/search?q=hi%22%3E%3Cimg+src%3Dx+onerror%3D%22BigInt%26%26alert%281%29%22+class%3Ddalfox%3E</td><td class='fix'>Context-encode all user input on output and add a strict Content-Security-Policy.</td></tr><tr><td><span class="badge" style="background:#e03131">HIGH</span></td><td>SQL injection (sqlmap)</td><td class='detail'>Parameter: id (GET)</td><td class='fix'>Use parameterized queries / prepared statements; never concatenate input into SQL.</td></tr><tr><td><span class="badge" style="background:#868e96">LOW</span></td><td>Missing security headers</td><td class='detail'>CSP (reduces XSS impact); HSTS (forces HTTPS); clickjacking protection; MIME-sniff protection</td><td class='fix'>Set the missing headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options) at the server/app.</td></tr></table></section>
+<section><h2>Manual review needed (what a scanner can't do)</h2>
+<details><summary>Show reviewer checklist</summary><pre>## Manual review + validation gate for http://127.0.0.1:8899
+_The scanner auto-covers known high-signal classes. The classes below need human judgement. Before calling ANY candidate a bug, pass this gate -- one NO = drop it:_
+
+Recon:
+```
+http://127.0.0.1:8899 [200] [Python:3.13.0]
+```
+
+**Validation gate (all must be YES):**
+1. Exploitable RIGHT NOW -- can every step be written as a real HTTP request?
+2. Harms a real user who took no unusual action (not &#x27;an admin can do X&#x27;)?
+3. Impact is concrete (money / PII / account takeover / RCE), not &#x27;technically possible&#x27;?
+4. Root cause is in an in-scope, production asset?
+5. Checked it is not a known/accepted duplicate (disclosed reports, changelog, docs)?
+6. NOT on the never-submit list (missing headers alone, SPF/DMARC, self-XSS, open-redirect alone, SSRF DNS-only, CORS wildcard with no credentialed secret)?
+
+**Manual classes to work:**
+- **Access control / IDOR:** every ID-addressable resource -- can you read/edit another user&#x27;s object by changing an id? (confirm per-object authz)
+- **Auth / session:** password reset &amp; email-change takeover, token reuse, JWT alg/claims, OAuth redirect/linking.
+- **Business logic:** price/coupon/quantity abuse, negative values, race conditions, workflow skips.
+- **Injection reachability:** reflected params -&gt; XSS/SQLi/SSRF where a real attacker-controlled sink is reachable (not just a smell).
+- **Outside the box:** forgotten/dev/staging hosts, old employee or test accounts still active, secrets in JS bundles or the org&#x27;s public repos.
+</pre></details></section>
+<footer>Generated by BugHunter. Authorized, non-destructive scan. Absence of findings &ne; secure.</footer>
+</div></body></html>
