@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      # Offline self-test only: parsers, report rendering, severity sort,
+      # HTML-escaping, exposed-file logic, scope guard, secret hygiene.
+      # --live-test is intentionally not run in CI (it needs httpx/nuclei/
+      # dalfox/sqlmap); run it locally.
+      - run: python scan.py --self-test

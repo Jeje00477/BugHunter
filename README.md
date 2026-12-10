@@ -1,5 +1,7 @@
 # BugHunter
 
+[![CI](https://github.com/Jeje00477/BugHunter/actions/workflows/ci.yml/badge.svg)](https://github.com/Jeje00477/BugHunter/actions/workflows/ci.yml)
+
 **A black-box web vulnerability scanner that turns a URL into an honest report — plus a white-box regression pipeline that mines a project's own security fixes for the bug the patch missed.**
 
 Most scanners optimise for a long findings list. BugHunter optimises for **honesty**: it cleanly separates what it *confirmed* from what still needs a human, attaches a concrete fix to every finding, and never pretends that a clean scan means a secure site. It is built for the realistic goal a small team actually has — *"make sure no known (one-day) bug ships"* — not the impossible one of catching every zero-day.
