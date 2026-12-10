@@ -470,7 +470,7 @@ h2{font-size:14px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;ma
  border-radius:999px;letter-spacing:.03em}
 .summary .badge{margin-right:6px}
 table{width:100%%;border-collapse:collapse;font-size:14px}
-th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#9ca3af;padding:0 8px 8px;border-bottom:1px solid #e5e7eb}
+th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280;padding:0 8px 8px;border-bottom:1px solid #e5e7eb}
 td{padding:10px 8px;border-top:1px solid #f1f3f5;vertical-align:top}
 td.detail{color:#374151;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
 td.fix{color:#1f7a3d;font-size:13px}
@@ -479,8 +479,8 @@ pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:aut
  font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
 details pre{background:#f8fafc;color:#1f2937;border:1px solid #e5e7eb}
 summary{cursor:pointer;font-weight:600}
-.muted{color:#9ca3af}
-footer{padding:16px 28px;color:#9ca3af;font-size:12px}
+.muted{color:#6b7280}
+footer{padding:16px 28px;color:#6b7280;font-size:12px}
 </style></head>
 <body><div class="wrap">
 <header><h1>Vulnerability scan report</h1>
