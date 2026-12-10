@@ -1,0 +1,4 @@
+# scan.py and the pipeline scripts use only the Python standard library.
+# The one pip dependency is sqlmap (used by --dast for SQL-injection testing).
+# The other scanners (httpx, nuclei, katana, dalfox) are Go binaries — see README.
+sqlmap

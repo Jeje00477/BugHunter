@@ -55,28 +55,57 @@ A project's freshest security fixes mark the surface nobody has re-reviewed — 
 
 ---
 
+## Installation
+
+**Reviewers — zero setup just to verify it runs.** The self-test is pure Python; no external tools or network needed:
+```bash
+python scan.py --self-test        # offline suite — expect "self-test OK"
+```
+
+Real scans, `--dast`, and `--live-test` need the external tools below. Requires **Python 3.10+** and **Go 1.21+**.
+
+```bash
+# Python tool
+pip install -r requirements.txt          # installs sqlmap
+
+# Go-based scanners -> land in `$(go env GOPATH)/bin` (add that dir to PATH)
+go install github.com/projectdiscovery/httpx/cmd/httpx@latest
+go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest
+go install github.com/projectdiscovery/katana/cmd/katana@latest
+go install github.com/hahwul/dalfox/v2@latest
+nuclei -update-templates
+
+# Regression track only: GitHub CLI `gh`, then `gh auth login`
+```
+
+Verify the whole toolchain end to end — spins up the bundled vulnerable app, scans it, and asserts XSS + SQLi are caught:
+```bash
+python scan.py --live-test
+```
+
+Any tool that is missing from `PATH` is reported as `__ERR__ tool not found` for that check and the scan continues — it never crashes.
+
+---
+
 ## Quickstart
 
 ```bash
-# 1) External tools on PATH (Go-based, from ProjectDiscovery et al.)
-#    httpx, nuclei, katana, dalfox   +   sqlmap (pip install sqlmap)   +   gh (for the regression track)
-
-# 2) Black-box scan (known-class only)
+# Black-box scan, known-class only
 python scan.py https://your-site.com --authorized --out report.md
 
-# 3) Full scan with active XSS/SQLi fuzzing, polite rate, styled HTML
+# Full scan: active XSS/SQLi fuzzing, polite rate, styled HTML
 python scan.py https://your-site.com --authorized --dast --rate 20 --out report.html
 
-# 4) Authenticated scan (credentials are never stored in the report)
+# Authenticated scan (credentials are never stored in the report)
 python scan.py https://your-site.com --authorized --dast \
   --cookie "session=..." --header "Authorization: Bearer ..."
 
-# 5) Regression track (needs `gh auth login`)
+# Regression track (needs `gh auth login`)
 python regression_leads.py discourse/discourse --limit 30 --out leads.md
 python sibling_analysis.py discourse/discourse --sha <commit> --src <local-clone> --out packet.md
 ```
 
-`scan.py` and the pipeline scripts are **pure Python standard library** — they shell out to the tools above. No `pip install` beyond `sqlmap`.
+`scan.py` and the pipeline scripts are **pure Python standard library** — they shell out to the tools above; the only `pip` dependency is `sqlmap`.
 
 ---
 
