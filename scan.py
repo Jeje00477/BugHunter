@@ -31,9 +31,9 @@ import sys
 import tempfile
 import time
 from datetime import date
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -137,6 +137,45 @@ SEC_HEADERS = {
     "x-content-type-options": "MIME-sniff protection",
 }
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+
+# --- terminal UX (colors go to stderr only, so --out/stdout stays clean) ---
+CYAN, GREEN, YELLOW = "\033[36m", "\033[32m", "\033[33m"
+SEV_TERM = {"critical": "\033[1;37;41m", "high": "\033[31m", "medium": "\033[33m",
+            "low": "\033[90m", "info": "\033[90m"}
+
+
+def _color_on():
+    return sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(text, code):
+    return "%s%s\033[0m" % (code, text) if (code and _color_on()) else text
+
+
+def _log(stage):
+    sys.stderr.write(_c("[*] ", CYAN) + stage + "\n")
+    sys.stderr.flush()
+
+
+def _banner():
+    line = "BugHunter v%s  --  black-box web vulnerability scanner" % __version__
+    bar = "=" * (len(line) + 2)
+    return "+%s+\n| %s |\n+%s+\n" % (bar, line, bar)
+
+
+def _print_summary(findings):
+    confirmed = [f for f in findings if f.get("confirmed")]
+    counts = {}
+    for f in confirmed:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    if not counts:
+        sys.stderr.write(_c("[=] 0 automated findings -- NOT proof the site is secure\n", YELLOW))
+        sys.stderr.flush()
+        return
+    parts = [_c(" %d %s " % (counts[s], s.upper()), SEV_TERM.get(s, ""))
+             for s in sorted(counts, key=lambda s: SEV_ORDER.get(s, 9))]
+    sys.stderr.write("[=] " + " ".join(parts) + "\n")
+    sys.stderr.flush()
 
 
 def run(cmd, timeout=120):
@@ -263,6 +302,49 @@ def scan_cors(url):
                "-H", "Origin: https://evil.example", "-A", "BugHunter-scan"]
               + _header_args() + [url.rstrip("/")], timeout=20)
     return _cors_finding(out)
+
+
+# High-confidence secret patterns only (low false-positive): a hit is a real leaked
+# credential, not a guess. shortcut: no entropy scan, add patterns as needed.
+SECRET_RES = [
+    ("AWS access key id", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("Google API key", re.compile(r"AIza[0-9A-Za-z\-_]{35}")),
+    ("Slack token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{10,}")),
+    ("Stripe live key", re.compile(r"sk_live_[0-9A-Za-z]{24,}")),
+    ("GitHub token", re.compile(r"gh[pousr]_[0-9A-Za-z]{36,}")),
+    ("Private key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")),
+]
+
+
+def _scan_secrets(text):
+    """Return labels of high-confidence secrets present in text. Pure, so it's unit-tested."""
+    return [label for label, rx in SECRET_RES if rx.search(text)]
+
+
+def _js_urls(base_url, html):
+    """In-scope .js URLs referenced by the page (third-party CDN scripts are dropped)."""
+    base = _base_domain(urlparse(base_url).hostname or "")
+    seen, out = set(), []
+    for m in re.finditer(r'src=["\']([^"\']+\.js[^"\']*)["\']', html, re.I):
+        u = urljoin(base_url, m.group(1))
+        if u not in seen and _in_scope(u, base):
+            seen.add(u)
+            out.append(u)
+    return out[:10]  # shortcut: cap 10 bundles; raise for a bigger SPA
+
+
+def scan_js_secrets(url):
+    """Fetch the page's own JS bundles and flag any leaked high-confidence credential."""
+    code, _, body = http_probe(url)
+    if not code or not body:
+        return []
+    hits = []
+    for ju in _js_urls(url, body):
+        _, _, js = http_probe(ju)
+        for label in sorted(set(_scan_secrets(js))):
+            hits.append({"severity": "high", "name": "Secret in JS bundle (%s)" % label,
+                         "detail": ju, "confirmed": True})
+    return hits
 
 
 def _parse_nuclei_jsonl(out):
@@ -399,6 +481,7 @@ FIXES = [
     ("cors misconfig", "Allowlist exact trusted origins; never reflect an arbitrary Origin together with credentials."),
     ("reflected xss", "Context-encode all user input on output and add a strict Content-Security-Policy."),
     ("sql injection", "Use parameterized queries / prepared statements; never concatenate input into SQL."),
+    ("secret in js", "Remove the secret from client-side code and rotate it immediately; keep secrets server-side."),
 ]
 
 
@@ -599,12 +682,18 @@ def _gate_triggered(findings, threshold):
 
 
 def scan(url, deep, dast=False):
+    _log("fingerprint")
     fp = fingerprint(url)
+    _log("known-class checks (exposed files, headers, cookies, CORS)")
     findings = scan_exposed(url) + scan_headers(url) + scan_cookies(url) + scan_cors(url)
+    _log("JS bundle secret scan")
+    findings += scan_js_secrets(url)
+    _log("nuclei templates")
     nuclei_findings, nuclei_err = scan_nuclei(url, deep)
     findings += nuclei_findings
     dast_note = None
     if dast:
+        _log("DAST fuzzing (dalfox XSS + sqlmap SQLi)")
         dast_findings, dast_note = scan_dast(url)
         findings += dast_findings
     return (url, fp, findings, nuclei_err, deep, dast_note)
@@ -714,6 +803,13 @@ def self_test():
     assert not _gate_triggered([{"severity": "low", "name": "L", "detail": "d", "confirmed": True}], "high")
     assert not _gate_triggered([], "low")
     assert _slug("Exposed sensitive file /.env") == "exposed-sensitive-file-env"
+    # JS secret scan: high-confidence patterns hit; benign text doesn't; CDN scripts out of scope
+    assert "AWS access key id" in _scan_secrets("x AKIAIOSFODNN7EXAMPLE y")
+    assert "Private key" in _scan_secrets("-----BEGIN RSA PRIVATE KEY-----\nMII...")
+    assert _scan_secrets("const base = 'https://api.example.com/v1'") == []
+    assert _js_urls("https://x.com/a", '<script src="/s/app.js"></script>') == ["https://x.com/s/app.js"]
+    assert _js_urls("https://x.com/a", '<script src="https://cdn.other.com/x.js"></script>') == []
+    assert _fix_for("Secret in JS bundle (AWS access key id)") != FIXES_FALLBACK
     print("self-test OK")
 
 
@@ -777,6 +873,7 @@ def main():
     AUTH["header"] = args.header
     if args.rate > 0:
         RATE["rps"] = args.rate
+    sys.stderr.write(_c(_banner(), CYAN))
     result = scan(args.url, args.deep, args.dast)
     low = (args.out or "").lower()
     if low.endswith(".json"):
@@ -793,6 +890,7 @@ def main():
         print("wrote report -> %s" % args.out)
     else:
         print(report)
+    _print_summary(result[2])
     if args.fail_on and _gate_triggered(result[2], args.fail_on):
         print("FAIL: a confirmed finding is at or above '%s' severity." % args.fail_on,
               file=sys.stderr)

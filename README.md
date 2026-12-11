@@ -28,7 +28,8 @@ Most scanners optimise for a long findings list. BugHunter optimises for **hones
 
 Give it a URL; it runs authorized, non-destructive checks and writes a report.
 
-- **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection.
+- **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection, and **leaked credentials in first-party JS bundles** (high-confidence patterns: AWS/Google/Slack/Stripe/GitHub keys, private keys).
+- **Readable CLI** — a banner, per-stage progress, and a colour-coded severity summary printed to **stderr** (so `--out`/piped JSON/SARIF on stdout stays clean); honours `NO_COLOR` and plain pipes.
 - **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) on crawled, in-scope parameters.
 - **`--cookie` / `--header` authenticated scanning** — the session is threaded through every tool so pages behind login are tested. **The credential is never logged or written to the report** — only a 12-char session hash appears, and the subprocess layer is scrubbed so a tool error can't echo the command carrying the token.
 - **Safe on production** — `--rate` caps requests/second across every tool and the scanner's own probes; the crawler's output is scope-filtered so the active fuzzers never touch a third-party host.
@@ -176,7 +177,8 @@ This is defensive, white-hat tooling.
 
 - [x] JSON / SARIF output (CI ingestion) + `--fail-on` CI gate
 - [ ] Scan history + diffing (re-scan a target, surface only what changed)
-- [ ] More classes: SSRF, open redirect, secrets in JS bundles
+- [x] Secrets in first-party JS bundles
+- [ ] More classes: SSRF, open redirect
 - [ ] Form-based login automation (today: supply a cookie/bearer)
 
 ---
