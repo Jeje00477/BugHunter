@@ -40,8 +40,9 @@ __version__ = "1.1.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
+# badge bg colors; low/info darkened to #6b7280/#5c636b so white badge text meets WCAG AA (>=4.5:1)
 SEV_COLORS = {"critical": "#b00020", "high": "#e03131", "medium": "#f08c00",
-              "low": "#868e96", "info": "#adb5bd"}
+              "low": "#6b7280", "info": "#5c636b"}
 
 # Authenticated-scan session. Set from CLI; NEVER printed, logged, or written to a report.
 # Only a 12-char hash of it ever surfaces (see _session_fingerprint).
