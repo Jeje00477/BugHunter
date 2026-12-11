@@ -37,7 +37,7 @@ import uuid
 from datetime import date
 from urllib.parse import urljoin, urlparse
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -575,6 +575,56 @@ def scan_ssrf(urls, oob=None):
     return hits
 
 
+# --- path traversal / local file inclusion ---
+LFI_PARAMS = {"file", "path", "page", "doc", "document", "template", "include", "load",
+              "read", "download", "name", "view", "dir", "folder", "filename", "filepath",
+              "log", "lang", "locale", "img", "image", "content", "src"}
+LFI_PAYLOADS = ("../../../../../../../../etc/passwd",
+                "..%2f..%2f..%2f..%2f..%2f..%2f..%2fetc%2fpasswd",
+                "../../../../../../../../Windows/win.ini",
+                "..\\..\\..\\..\\..\\..\\..\\Windows\\win.ini")
+# distinctive content of the canonical read targets (unix /etc/passwd, windows win.ini)
+LFI_MARKER = re.compile(r"root:[^:]*:0:0:|\[extensions\]|\[fonts\]|for 16-bit app support", re.I)
+
+
+def _is_lfi(body):
+    """True only if a response contains the distinctive content of a sensitive system file
+    actually read back (not just an error echoing the path). Pure -> unit-tested."""
+    return bool(LFI_MARKER.search(body or ""))
+
+
+def _lfi_candidates(urls):
+    """(url, param) pairs whose param name commonly names a file/path. Pure."""
+    out = []
+    for u in urls:
+        for pair in urlparse(u).query.split("&"):
+            k = pair.split("=", 1)[0]
+            if k.lower() in LFI_PARAMS:
+                out.append((u, k))
+    return out
+
+
+def scan_lfi(urls):
+    """ACTIVE: set file/path-looking params to traversal payloads; confirm only if a known
+    system file's content comes back. Non-destructive (GET-only reads)."""
+    hits, seen = [], set()
+    for u, k in _lfi_candidates(urls)[:20]:  # shortcut: cap 20 params
+        if (u, k) in seen:
+            continue
+        for payload in LFI_PAYLOADS:
+            time.sleep(_delay_s())
+            target = _set_param(u, k, payload)
+            _, _, body = http_probe(target)
+            if _is_lfi(body):
+                seen.add((u, k))
+                hits.append({"severity": "high",
+                             "name": "Path traversal / local file inclusion",
+                             "detail": "param '%s' reads server files: %s" % (k, target[:180]),
+                             "confirmed": True})
+                break
+    return hits
+
+
 # --- access control / IDOR (2-account replay) ---
 # object-addressing URLs: a numeric path segment, an *id* query param, or a UUID.
 OBJ_ID_RE = re.compile(r"/\d+(?:/|$)|[?&][^=&]*id[^=&]*=|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
@@ -770,7 +820,7 @@ def scan_dast(url, oob=None):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(urls))
-        findings = scan_open_redirect(urls) + scan_ssrf(urls, oob)
+        findings = scan_open_redirect(urls) + scan_ssrf(urls, oob) + scan_lfi(urls)
         dfx = run([GOBIN + "/dalfox.exe", "file", path, "--format", "plain",
                    "--no-color", "--no-spinner", "--worker", str(_dalfox_workers())]
                   + _header_args(), timeout=600)
@@ -782,7 +832,8 @@ def scan_dast(url, oob=None):
         if not smap.startswith("__ERR__"):
             findings += _parse_sqlmap(smap)
         return findings, ("fuzzed %d parameterized URL(s) (dalfox XSS + sqlmap SQLi + "
-                          "open-redirect + SSRF%s)" % (len(urls), " incl. blind/OOB" if oob else ""))
+                          "open-redirect + SSRF + path-traversal%s)"
+                          % (len(urls), " incl. blind/OOB" if oob else ""))
     finally:
         try:
             os.remove(path)
@@ -836,6 +887,7 @@ FIXES = [
     ("pprof", "Remove or auth-gate Go net/http/pprof debug endpoints in production."),
     ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
     ("idor", "Enforce per-object authorization on every request (verify the object belongs to the session user); never rely on IDs being unguessable."),
+    ("traversal", "Never build file paths from user input; map fixed IDs to paths server-side and canonicalize + validate against a base directory."),
     ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
 ]
 
@@ -1237,6 +1289,13 @@ def self_test():
     assert not _has_object_id("https://x.com/about")
     assert _session_header_args({"cookie": "s=1", "header": "X: y"}) == ["-H", "Cookie: s=1", "-H", "X: y"]
     assert _fix_for("IDOR / broken object-level authorization") != FIXES_FALLBACK
+    # path traversal / LFI: system-file content back -> hit; path-only / normal page -> none
+    assert _is_lfi("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:")
+    assert _is_lfi("; for 16-bit app support\n[fonts]\n[extensions]")
+    assert not _is_lfi("Error: file ../../etc/passwd not found")
+    assert not _is_lfi("<html>home</html>")
+    assert _lfi_candidates(["https://x.com/d?file=a&q=1"]) == [("https://x.com/d?file=a&q=1", "file")]
+    assert _fix_for("Path traversal / local file inclusion") != FIXES_FALLBACK
     # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
     # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
     try:
@@ -1275,7 +1334,8 @@ def live_test():
         assert any("Reflected XSS" in n for n in names), "live-test FAILED: DAST missed XSS"
         assert any("SQL injection" in n for n in names), "live-test FAILED: DAST missed SQLi"
         assert any("IDOR" in n for n in names), "live-test FAILED: 2-account replay missed IDOR"
-        print("live-test OK (XSS + SQLi + IDOR all caught end-to-end)")
+        assert any("Path traversal" in n for n in names), "live-test FAILED: DAST missed LFI"
+        print("live-test OK (XSS + SQLi + IDOR + LFI all caught end-to-end)")
     finally:
         AUTH["cookie"] = ""
         AUTH_B["cookie"] = ""

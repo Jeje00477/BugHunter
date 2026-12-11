@@ -4,6 +4,7 @@ Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /search?q=   reflected XSS (raw echo into HTML)
   /item?id=    error-based SQLi (string-concat into a sqlite query)
   /account?id= IDOR: any logged-in user reads any account (no per-object authz); anon blocked
+  /download?file= path traversal / LFI (opens a user-supplied path with no sanitization)
 Run standalone: python vuln_testapp.py 8899
 """
 import sqlite3
@@ -53,10 +54,19 @@ class H(BaseHTTPRequestHandler):
             self._send(200, "<html><body>Account %s — holder: Jane Doe, "
                             "balance: $42,105.00, card ending 1234, "
                             "SSN ***-**-6789</body></html>" % aid)
+        elif u.path == "/download":
+            fn = (q.get("file") or [""])[0]
+            # VULN: opens a user-supplied path, no sanitization -> path traversal / LFI
+            try:
+                with open(fn, "r", encoding="utf-8", errors="replace") as fh:
+                    self._send(200, "<pre>%s</pre>" % fh.read(4096))
+            except Exception:
+                self._send(404, "<html><body>file not found</body></html>")
         else:
             self._send(200, '<html><body><a href="/search?q=hi">search</a> '
                             '<a href="/item?id=1">item</a> '
-                            '<a href="/account?id=1001">account</a></body></html>')
+                            '<a href="/account?id=1001">account</a> '
+                            '<a href="/download?file=readme.txt">download</a></body></html>')
 
 
 if __name__ == "__main__":
