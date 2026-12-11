@@ -38,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -735,6 +735,53 @@ def scan_cmdi(urls, oob=None):
     return hits
 
 
+# --- server-side template injection ---
+SSTI_PARAMS = {"name", "q", "search", "query", "msg", "message", "template", "tpl", "input",
+               "data", "content", "title", "subject", "comment", "text", "value", "greeting",
+               "user", "username", "lang", "page", "view", "preview", "nickname"}
+# distinctive product so a coincidental match is near-impossible: 7919 * 7907 = 62615533.
+_SSTI_A, _SSTI_B = 7919, 7907
+SSTI_PRODUCT = str(_SSTI_A * _SSTI_B)
+SSTI_PAYLOADS = ("{{%d*%d}}" % (_SSTI_A, _SSTI_B), "${%d*%d}" % (_SSTI_A, _SSTI_B),
+                 "#{%d*%d}" % (_SSTI_A, _SSTI_B), "<%%= %d*%d %%>" % (_SSTI_A, _SSTI_B))
+
+
+def _is_ssti(body, product=SSTI_PRODUCT):
+    """True only if the template engine EVALUATED our expression (the product appears in the
+    response). A verbatim-reflected payload has no product, so it's not a hit. Pure."""
+    return product in (body or "")
+
+
+def _ssti_candidates(urls):
+    out = []
+    for u in urls:
+        for pair in urlparse(u).query.split("&"):
+            k = pair.split("=", 1)[0]
+            if k.lower() in SSTI_PARAMS:
+                out.append((u, k))
+    return out
+
+
+def scan_ssti(urls):
+    """ACTIVE: inject template expressions whose product is distinctive; confirm only if the
+    engine evaluated it (product in the response). Non-destructive (GET-only)."""
+    hits, seen = [], set()
+    for u, k in _ssti_candidates(urls)[:20]:  # shortcut: cap 20 params
+        if (u, k) in seen:
+            continue
+        for payload in SSTI_PAYLOADS:
+            time.sleep(_delay_s())
+            target = _set_param(u, k, quote(payload, safe=""))
+            _, _, body = http_probe(target)
+            if _is_ssti(body):
+                seen.add((u, k))
+                hits.append({"severity": "high", "name": "Server-side template injection (SSTI)",
+                             "detail": "param '%s' evaluated %r -> %s (often leads to RCE)"
+                                       % (k, payload, SSTI_PRODUCT), "confirmed": True})
+                break
+    return hits
+
+
 # --- access control / IDOR (2-account replay) ---
 # object-addressing URLs: a numeric path segment, an *id* query param, or a UUID.
 OBJ_ID_RE = re.compile(r"/\d+(?:/|$)|[?&][^=&]*id[^=&]*=|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
@@ -931,7 +978,7 @@ def scan_dast(url, oob=None):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(urls))
         findings = (scan_open_redirect(urls) + scan_ssrf(urls, oob)
-                    + scan_lfi(urls) + scan_cmdi(urls, oob))
+                    + scan_lfi(urls) + scan_cmdi(urls, oob) + scan_ssti(urls))
         dfx = run([GOBIN + "/dalfox.exe", "file", path, "--format", "plain",
                    "--no-color", "--no-spinner", "--worker", str(_dalfox_workers())]
                   + _header_args(), timeout=600)
@@ -943,8 +990,8 @@ def scan_dast(url, oob=None):
         if not smap.startswith("__ERR__"):
             findings += _parse_sqlmap(smap)
         return findings, ("fuzzed %d parameterized URL(s) (dalfox XSS + sqlmap SQLi + "
-                          "open-redirect + SSRF + path-traversal%s)"
-                          % (len(urls), " incl. blind/OOB" if oob else ""))
+                          "open-redirect + SSRF + path-traversal + SSTI%s)"
+                          % (len(urls), " + blind cmdi/OOB" if oob else ""))
     finally:
         try:
             os.remove(path)
@@ -1000,6 +1047,7 @@ FIXES = [
     ("jwt", "Use a strong random signing secret (or RS256 with a protected key); reject alg=none and algorithm confusion; set a short exp."),
     ("idor", "Enforce per-object authorization on every request (verify the object belongs to the session user); never rely on IDs being unguessable."),
     ("traversal", "Never build file paths from user input; map fixed IDs to paths server-side and canonicalize + validate against a base directory."),
+    ("template injection", "Don't render user input as template source; pass it as sandboxed data/variables and keep the engine sandboxed."),
     ("command injection", "Never pass user input to a shell; use parameterized process APIs (no shell=True), allowlist inputs, and reject shell metacharacters."),
     ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
 ]
@@ -1432,6 +1480,11 @@ def self_test():
     assert [f["name"] for f in strong] == ["JWT has no exp (expiry) claim"]  # strong secret not cracked
     assert _analyze_jwt("not-a-jwt") == []
     assert _fix_for("JWT signed with a weak/guessable secret 'secret'") != FIXES_FALLBACK
+    # SSTI: product present only if the engine evaluated it; verbatim reflection is not a hit
+    assert _is_ssti("Hello 62615533!", "62615533")
+    assert not _is_ssti("Hello {{7919*7907}}!", "62615533")
+    assert _ssti_candidates(["https://x.com/p?name=a&z=1"]) == [("https://x.com/p?name=a&z=1", "name")]
+    assert _fix_for("Server-side template injection (SSTI)") != FIXES_FALLBACK
     # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
     # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
     try:
@@ -1471,7 +1524,8 @@ def live_test():
         assert any("SQL injection" in n for n in names), "live-test FAILED: DAST missed SQLi"
         assert any("IDOR" in n for n in names), "live-test FAILED: 2-account replay missed IDOR"
         assert any("Path traversal" in n for n in names), "live-test FAILED: DAST missed LFI"
-        print("live-test OK (XSS + SQLi + IDOR + LFI all caught end-to-end)")
+        assert any("template injection" in n.lower() for n in names), "live-test FAILED: DAST missed SSTI"
+        print("live-test OK (XSS + SQLi + IDOR + LFI + SSTI all caught end-to-end)")
     finally:
         AUTH["cookie"] = ""
         AUTH_B["cookie"] = ""

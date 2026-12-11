@@ -6,9 +6,11 @@ Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /account?id= IDOR: any logged-in user reads any account (no per-object authz); anon blocked
   /download?file= path traversal / LFI (opens a user-supplied path with no sanitization)
   /ping?host=     OS command injection (user input into a shell command)
+  /greet?name=    SSTI (user input rendered as template source, {{expr}} evaluated)
 Run standalone: python vuln_testapp.py 8899
 """
 import os
+import re
 import sqlite3
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -69,12 +71,23 @@ class H(BaseHTTPRequestHandler):
             # VULN: user input concatenated into a shell command -> OS command injection
             os.system(("ping -n 1 " if os.name == "nt" else "ping -c 1 ") + host)
             self._send(200, "<html><body>pinged</body></html>")
+        elif u.path == "/greet":
+            name = (q.get("name") or ["guest"])[0]
+            # VULN: user input rendered as template source -> SSTI ({{expr}} is eval'd)
+            def _ev(m):
+                try:
+                    return str(eval(m.group(1), {"__builtins__": {}}))
+                except Exception:
+                    return m.group(0)
+            self._send(200, "<html><body>%s</body></html>"
+                       % re.sub(r"\{\{(.+?)\}\}", _ev, "Hello %s!" % name))
         else:
             self._send(200, '<html><body><a href="/search?q=hi">search</a> '
                             '<a href="/item?id=1">item</a> '
                             '<a href="/account?id=1001">account</a> '
                             '<a href="/download?file=readme.txt">download</a> '
-                            '<a href="/ping?host=127.0.0.1">ping</a></body></html>')
+                            '<a href="/ping?host=127.0.0.1">ping</a> '
+                            '<a href="/greet?name=guest">greet</a></body></html>')
 
 
 if __name__ == "__main__":
