@@ -32,7 +32,7 @@ Most scanners optimise for a long findings list. BugHunter optimises for **hones
 
 Give it a URL; it runs authorized, non-destructive checks and writes a report.
 
-- **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection, and **leaked credentials in first-party JS bundles** (high-confidence patterns: AWS/Google/Slack/Stripe/GitHub keys, private keys).
+- **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection, **leaked credentials in first-party JS bundles** (high-confidence patterns: AWS/Google/Slack/Stripe/GitHub keys, private keys), and **GraphQL introspection left enabled** (confirmed by an actual schema response).
 - **Readable CLI** — a banner, per-stage progress, and a colour-coded severity summary printed to **stderr** (so `--out`/piped JSON/SARIF on stdout stays clean); honours `NO_COLOR` and plain pipes.
 - **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) + **open redirect** (canary-confirmed) + **SSRF** on crawled, in-scope parameters.
 - **SSRF, honestly confirmed** — in-band cloud-metadata reflection (needs no infrastructure) plus **blind SSRF** via `--oob`: a built-in [interactsh](https://github.com/projectdiscovery/interactsh) client (no VPS required) that registers a callback domain, injects a unique canary per parameter, and only reports a finding when the target *actually calls back* (RSA-OAEP + AES-256-CTR, mode verified against the live server).

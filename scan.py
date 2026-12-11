@@ -36,7 +36,7 @@ import uuid
 from datetime import date
 from urllib.parse import urljoin, urlparse
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -306,6 +306,37 @@ def scan_cors(url):
                "-H", "Origin: https://evil.example", "-A", "BugHunter-scan"]
               + _header_args() + [url.rstrip("/")], timeout=20)
     return _cors_finding(out)
+
+
+# common GraphQL endpoints; a tiny introspection query confirms the schema is exposed.
+GRAPHQL_PATHS = ("/graphql", "/api/graphql", "/v1/graphql", "/query", "/gql")
+INTROSPECTION_Q = '{"query":"query{__schema{queryType{name}}}"}'
+
+
+def _is_introspection(body):
+    """True only if the response is a GraphQL result whose __schema came back (introspection
+    actually enabled) -- not an error or a non-GraphQL page. Pure, so it's unit-tested."""
+    try:
+        d = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    data = d.get("data") if isinstance(d, dict) else None
+    return (isinstance(data, dict) and isinstance(data.get("__schema"), dict)
+            and bool(data["__schema"].get("queryType")))
+
+
+def scan_graphql(url):
+    """Probe common GraphQL endpoints with a minimal introspection query; confirm only if
+    the schema is actually returned. Non-destructive (one read-only POST per candidate)."""
+    for path in GRAPHQL_PATHS:
+        time.sleep(_delay_s())
+        body = run(["curl", "-sS", "-m", "12", "-X", "POST", "-A", "BugHunter-scan",
+                    "-H", "Content-Type: application/json", "-d", INTROSPECTION_Q]
+                   + _header_args() + [url.rstrip("/") + path], timeout=20)
+        if not body.startswith("__ERR__") and _is_introspection(body):
+            return [{"severity": "medium", "name": "GraphQL introspection enabled",
+                     "detail": url.rstrip("/") + path, "confirmed": True}]
+    return []  # shortcut: stop at the first exposed endpoint; most apps mount one
 
 
 # params whose value is commonly a redirect target
@@ -681,6 +712,7 @@ FIXES = [
     ("reflected xss", "Context-encode all user input on output and add a strict Content-Security-Policy."),
     ("sql injection", "Use parameterized queries / prepared statements; never concatenate input into SQL."),
     ("secret in js", "Remove the secret from client-side code and rotate it immediately; keep secrets server-side."),
+    ("graphql introspection", "Disable introspection in production (or require auth for it); it hands an attacker your full API schema."),
     ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
     ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
 ]
@@ -903,6 +935,8 @@ def scan(url, deep, dast=False, oob=None):
     findings = scan_exposed(url) + scan_headers(url) + scan_cookies(url) + scan_cors(url)
     _log("JS bundle secret scan")
     findings += scan_js_secrets(url)
+    _log("GraphQL introspection")
+    findings += scan_graphql(url)
     _log("nuclei templates")
     nuclei_findings, nuclei_err = scan_nuclei(url, deep)
     findings += nuclei_findings
@@ -1049,6 +1083,12 @@ def self_test():
     assert _is_metadata_leak("ami-id\ninstance-id\niam/\n")
     assert not _is_metadata_leak("welcome, your iam/ dashboard is ready")  # one stray marker only
     assert _fix_for("SSRF (blind, OOB callback)") != FIXES_FALLBACK
+    # GraphQL introspection: schema returned -> hit; error / null / non-JSON -> no hit
+    assert _is_introspection('{"data":{"__schema":{"queryType":{"name":"Query"}}}}')
+    assert not _is_introspection('{"errors":[{"message":"introspection is disabled"}]}')
+    assert not _is_introspection('{"data":null}')
+    assert not _is_introspection("<html>login</html>")
+    assert _fix_for("GraphQL introspection enabled") != FIXES_FALLBACK
     # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
     # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
     try:
