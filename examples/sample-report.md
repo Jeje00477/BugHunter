@@ -1,35 +1,39 @@
-# Vulnerability scan: http://127.0.0.1:8899
-_2026-12-10 - BugHunter scan (black-box, known-class MVP)_
+# Vulnerability scan: https://shop.example.com
+_2026-12-12 - BugHunter scan (black-box, known-class MVP)_
 
 > **Honest scope:** this checks KNOWN high-signal classes (exposed files, misconfig, missing controls, known CVEs, takeover). It does NOT find zero-days or most logic/IDOR bugs -- those need the manual packet below. **No findings is NOT proof the site is secure.**
 
 ## Fingerprint
 ```
-http://127.0.0.1:8899 [200] [Python:3.13.0]
+https://shop.example.com [200] [nginx, React, Express] [Acme Shop]
 ```
 
-## Confirmed findings (6)
-- **[HIGH] Reflected XSS (dalfox)** - [POC][V][GET][inHTML-URL] http://127.0.0.1:8899/search?q=hi%3E%3Clink+rel%3Dpreload+href%3D%2F%2Fevil.com+onload%3Dalert%281%29+class%3Ddalfox%3E
-  - _Fix:_ Context-encode all user input on output and add a strict Content-Security-Policy.
-- **[HIGH] Reflected XSS (dalfox)** - [POC][V][GET][headless] http://127.0.0.1:8899/search?q=javascript%3Aalert%281%29
-  - _Fix:_ Context-encode all user input on output and add a strict Content-Security-Policy.
-- **[HIGH] Reflected XSS (dalfox)** - [POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Cimg%2Fsrc%2Fonerror%3D.1%7Calert%601%60%3E
-  - _Fix:_ Context-encode all user input on output and add a strict Content-Security-Policy.
-- **[HIGH] Reflected XSS (dalfox)** - [POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Balert%281%29%3B
+## Confirmed findings (8)
+- **[HIGH] SSRF (blind, OOB callback)** - param 'url' made the server call our canary c0a1...e9.oast.fun: https://shop.example.com/api/fetch?url=...
+  - _Fix:_ Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side.
+- **[HIGH] SSRF (cloud metadata reflected)** - param 'image' fetched http://169.254.169.254/latest/meta-data/ and reflected it: https://shop.example.com/thumbnail?image=...
+  - _Fix:_ Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side.
+- **[HIGH] Reflected XSS (dalfox)** - [POC][V][GET] https://shop.example.com/search?q=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E
   - _Fix:_ Context-encode all user input on output and add a strict Content-Security-Policy.
 - **[HIGH] SQL injection (sqlmap)** - Parameter: id (GET)
   - _Fix:_ Use parameterized queries / prepared statements; never concatenate input into SQL.
-- **[LOW] Missing security headers** - CSP (reduces XSS impact); HSTS (forces HTTPS); clickjacking protection; MIME-sniff protection
+- **[HIGH] Secret in JS bundle (AWS access key id)** - https://shop.example.com/static/app.min.js
+  - _Fix:_ Remove the secret from client-side code and rotate it immediately; keep secrets server-side.
+- **[MEDIUM] Open redirect** - param 'next' redirects off-site: https://shop.example.com/login?next=https://evil.example/bh
+  - _Fix:_ Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host.
+- **[LOW] Cookie missing Secure+HttpOnly** - cookie 'session'
+  - _Fix:_ Add the Secure and HttpOnly flags (and SameSite) to session cookies.
+- **[LOW] Missing security headers** - CSP (reduces XSS impact); HSTS (forces HTTPS)
   - _Fix:_ Set the missing headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options) at the server/app.
 
-_DAST fuzzing: fuzzed 2 parameterized URL(s) (dalfox XSS + sqlmap SQLi)._
+_DAST fuzzing: fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF incl. blind/OOB)._
 
-## Manual review + validation gate for http://127.0.0.1:8899
+## Manual review + validation gate for https://shop.example.com
 _The scanner auto-covers known high-signal classes. The classes below need human judgement. Before calling ANY candidate a bug, pass this gate -- one NO = drop it:_
 
 Recon:
 ```
-http://127.0.0.1:8899 [200] [Python:3.13.0]
+https://shop.example.com [200] [nginx, React, Express] [Acme Shop]
 ```
 
 **Validation gate (all must be YES):**

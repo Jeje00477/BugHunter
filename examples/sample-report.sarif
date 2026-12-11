@@ -6,17 +6,27 @@
       "tool": {
         "driver": {
           "name": "BugHunter",
-          "version": "0.3.0",
+          "version": "1.1.0",
           "informationUri": "https://github.com/Jeje00477/BugHunter",
           "rules": [
             {
-              "id": "missing-security-headers",
-              "name": "Missing security headers",
+              "id": "ssrf-blind-oob-callback",
+              "name": "SSRF (blind, OOB callback)",
               "shortDescription": {
-                "text": "Missing security headers"
+                "text": "SSRF (blind, OOB callback)"
               },
               "properties": {
-                "security-severity": "2.0"
+                "security-severity": "8.0"
+              }
+            },
+            {
+              "id": "ssrf-cloud-metadata-reflected",
+              "name": "SSRF (cloud metadata reflected)",
+              "shortDescription": {
+                "text": "SSRF (cloud metadata reflected)"
+              },
+              "properties": {
+                "security-severity": "8.0"
               }
             },
             {
@@ -38,26 +48,66 @@
               "properties": {
                 "security-severity": "8.0"
               }
+            },
+            {
+              "id": "secret-in-js-bundle-aws-access-key-id",
+              "name": "Secret in JS bundle (AWS access key id)",
+              "shortDescription": {
+                "text": "Secret in JS bundle (AWS access key id)"
+              },
+              "properties": {
+                "security-severity": "8.0"
+              }
+            },
+            {
+              "id": "open-redirect",
+              "name": "Open redirect",
+              "shortDescription": {
+                "text": "Open redirect"
+              },
+              "properties": {
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "cookie-missing-secure-httponly",
+              "name": "Cookie missing Secure+HttpOnly",
+              "shortDescription": {
+                "text": "Cookie missing Secure+HttpOnly"
+              },
+              "properties": {
+                "security-severity": "2.0"
+              }
+            },
+            {
+              "id": "missing-security-headers",
+              "name": "Missing security headers",
+              "shortDescription": {
+                "text": "Missing security headers"
+              },
+              "properties": {
+                "security-severity": "2.0"
+              }
             }
           ]
         }
       },
       "results": [
         {
-          "ruleId": "missing-security-headers",
-          "level": "note",
+          "ruleId": "ssrf-blind-oob-callback",
+          "level": "error",
           "message": {
-            "text": "Missing security headers \u2014 CSP (reduces XSS impact); HSTS (forces HTTPS); clickjacking protection; MIME-sniff protection"
+            "text": "SSRF (blind, OOB callback) \u2014 param 'url' made the server call our canary c0a1...e9.oast.fun: https://shop.example.com/api/fetch?url=..."
           },
           "properties": {
-            "severity": "low"
+            "severity": "high"
           }
         },
         {
-          "ruleId": "reflected-xss-dalfox",
+          "ruleId": "ssrf-cloud-metadata-reflected",
           "level": "error",
           "message": {
-            "text": "Reflected XSS (dalfox) \u2014 [POC][R][GET][inHTML-URL] http://127.0.0.1:8899/search?q=hi%3E%3Csvg%3E%3Cuse+href%3Ddata%3Aimage%2Fsvg%2Bxml%2C%3Csvg+id%3D%27x%27+xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27+onload%3D%27alert%281%29%27%3E%3C%2Fsvg%3E%23x%3E"
+            "text": "SSRF (cloud metadata reflected) \u2014 param 'image' fetched http://169.254.169.254/latest/meta-data/ and reflected it: https://shop.example.com/thumbnail?image=..."
           },
           "properties": {
             "severity": "high"
@@ -67,37 +117,7 @@
           "ruleId": "reflected-xss-dalfox",
           "level": "error",
           "message": {
-            "text": "Reflected XSS (dalfox) \u2014 [POC][V][GET][inHTML-URL] http://127.0.0.1:8899/search?q=hi%22%3E%3CIMG+SRC%3Dx+onsearch%3D%22alert%28String.fromCharCode%2888%2C83%2C83%29%29%22+class%3Ddalfox%3E"
-          },
-          "properties": {
-            "severity": "high"
-          }
-        },
-        {
-          "ruleId": "reflected-xss-dalfox",
-          "level": "error",
-          "message": {
-            "text": "Reflected XSS (dalfox) \u2014 [POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Cimg%2Fsrc%2Fonerror%3D.1%7Calert%601%60%3E"
-          },
-          "properties": {
-            "severity": "high"
-          }
-        },
-        {
-          "ruleId": "reflected-xss-dalfox",
-          "level": "error",
-          "message": {
-            "text": "Reflected XSS (dalfox) \u2014 [POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Balert%281%29%3B"
-          },
-          "properties": {
-            "severity": "high"
-          }
-        },
-        {
-          "ruleId": "reflected-xss-dalfox",
-          "level": "error",
-          "message": {
-            "text": "Reflected XSS (dalfox) \u2014 [POC][V][GET][headless] http://127.0.0.1:8899/search?q=javascript%3Aalert%281%29"
+            "text": "Reflected XSS (dalfox) \u2014 [POC][V][GET] https://shop.example.com/search?q=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E"
           },
           "properties": {
             "severity": "high"
@@ -111,6 +131,46 @@
           },
           "properties": {
             "severity": "high"
+          }
+        },
+        {
+          "ruleId": "secret-in-js-bundle-aws-access-key-id",
+          "level": "error",
+          "message": {
+            "text": "Secret in JS bundle (AWS access key id) \u2014 https://shop.example.com/static/app.min.js"
+          },
+          "properties": {
+            "severity": "high"
+          }
+        },
+        {
+          "ruleId": "open-redirect",
+          "level": "warning",
+          "message": {
+            "text": "Open redirect \u2014 param 'next' redirects off-site: https://shop.example.com/login?next=https://evil.example/bh"
+          },
+          "properties": {
+            "severity": "medium"
+          }
+        },
+        {
+          "ruleId": "cookie-missing-secure-httponly",
+          "level": "note",
+          "message": {
+            "text": "Cookie missing Secure+HttpOnly \u2014 cookie 'session'"
+          },
+          "properties": {
+            "severity": "low"
+          }
+        },
+        {
+          "ruleId": "missing-security-headers",
+          "level": "note",
+          "message": {
+            "text": "Missing security headers \u2014 CSP (reduces XSS impact); HSTS (forces HTTPS)"
+          },
+          "properties": {
+            "severity": "low"
           }
         }
       ]

@@ -1,43 +1,37 @@
 {
   "tool": "BugHunter",
-  "version": "0.3.0",
-  "target": "http://127.0.0.1:8899",
-  "date": "2026-12-11",
-  "fingerprint": "http://127.0.0.1:8899 [200] [Python:3.13.0]",
+  "version": "1.1.0",
+  "target": "https://shop.example.com",
+  "date": "2026-12-12",
+  "fingerprint": "https://shop.example.com [200] [nginx, React, Express] [Acme Shop]",
   "authenticated_session": null,
   "deep": false,
-  "dast_note": "fuzzed 2 parameterized URL(s) (dalfox XSS + sqlmap SQLi)",
+  "dast_note": "fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF incl. blind/OOB)",
   "nuclei_error": null,
   "summary": {
     "high": 5,
-    "low": 1
+    "medium": 1,
+    "low": 2
   },
   "findings": [
     {
       "severity": "high",
-      "name": "Reflected XSS (dalfox)",
-      "detail": "[POC][V][GET][inHTML-URL] http://127.0.0.1:8899/search?q=hi%3E%3Cembed+src%3Djavascript%3Aalert%281%29+class%3Ddalfox%3E%3C%2Fembed%3E",
-      "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
+      "name": "SSRF (blind, OOB callback)",
+      "detail": "param 'url' made the server call our canary c0a1...e9.oast.fun: https://shop.example.com/api/fetch?url=...",
+      "fix": "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side.",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "SSRF (cloud metadata reflected)",
+      "detail": "param 'image' fetched http://169.254.169.254/latest/meta-data/ and reflected it: https://shop.example.com/thumbnail?image=...",
+      "fix": "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side.",
       "confirmed": true
     },
     {
       "severity": "high",
       "name": "Reflected XSS (dalfox)",
-      "detail": "[POC][V][GET][headless] http://127.0.0.1:8899/search?q=javascript%3Aalert%281%29",
-      "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
-      "confirmed": true
-    },
-    {
-      "severity": "high",
-      "name": "Reflected XSS (dalfox)",
-      "detail": "[POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Cimg%2Fsrc%2Fonerror%3D.1%7Calert%601%60%3E",
-      "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
-      "confirmed": true
-    },
-    {
-      "severity": "high",
-      "name": "Reflected XSS (dalfox)",
-      "detail": "[POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Balert%281%29%3B",
+      "detail": "[POC][V][GET] https://shop.example.com/search?q=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E",
       "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
       "confirmed": true
     },
@@ -49,9 +43,30 @@
       "confirmed": true
     },
     {
+      "severity": "high",
+      "name": "Secret in JS bundle (AWS access key id)",
+      "detail": "https://shop.example.com/static/app.min.js",
+      "fix": "Remove the secret from client-side code and rotate it immediately; keep secrets server-side.",
+      "confirmed": true
+    },
+    {
+      "severity": "medium",
+      "name": "Open redirect",
+      "detail": "param 'next' redirects off-site: https://shop.example.com/login?next=https://evil.example/bh",
+      "fix": "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host.",
+      "confirmed": true
+    },
+    {
+      "severity": "low",
+      "name": "Cookie missing Secure+HttpOnly",
+      "detail": "cookie 'session'",
+      "fix": "Add the Secure and HttpOnly flags (and SameSite) to session cookies.",
+      "confirmed": true
+    },
+    {
       "severity": "low",
       "name": "Missing security headers",
-      "detail": "CSP (reduces XSS impact); HSTS (forces HTTPS); clickjacking protection; MIME-sniff protection",
+      "detail": "CSP (reduces XSS impact); HSTS (forces HTTPS)",
       "fix": "Set the missing headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options) at the server/app.",
       "confirmed": true
     }
