@@ -5,8 +5,10 @@ Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /item?id=    error-based SQLi (string-concat into a sqlite query)
   /account?id= IDOR: any logged-in user reads any account (no per-object authz); anon blocked
   /download?file= path traversal / LFI (opens a user-supplied path with no sanitization)
+  /ping?host=     OS command injection (user input into a shell command)
 Run standalone: python vuln_testapp.py 8899
 """
+import os
 import sqlite3
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -62,11 +64,17 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, "<pre>%s</pre>" % fh.read(4096))
             except Exception:
                 self._send(404, "<html><body>file not found</body></html>")
+        elif u.path == "/ping":
+            host = (q.get("host") or ["127.0.0.1"])[0]
+            # VULN: user input concatenated into a shell command -> OS command injection
+            os.system(("ping -n 1 " if os.name == "nt" else "ping -c 1 ") + host)
+            self._send(200, "<html><body>pinged</body></html>")
         else:
             self._send(200, '<html><body><a href="/search?q=hi">search</a> '
                             '<a href="/item?id=1">item</a> '
                             '<a href="/account?id=1001">account</a> '
-                            '<a href="/download?file=readme.txt">download</a></body></html>')
+                            '<a href="/download?file=readme.txt">download</a> '
+                            '<a href="/ping?host=127.0.0.1">ping</a></body></html>')
 
 
 if __name__ == "__main__":
