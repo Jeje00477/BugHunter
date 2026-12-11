@@ -22,5 +22,5 @@
 
   <text x="24" y="300" fill="#e6edf3">wrote report -&gt; report.sarif</text>
 
-  <text x="24" y="336"><tspan fill="#e6edf3">[=] </tspan><tspan fill="#f85149" font-weight="bold">5 HIGH</tspan><tspan fill="#8b949e">   </tspan><tspan fill="#ffa657" font-weight="bold">2 MEDIUM</tspan><tspan fill="#8b949e">   2 LOW</tspan></text>
+  <text x="24" y="336"><tspan fill="#e6edf3">[=] </tspan><tspan fill="#f85149" font-weight="bold">6 HIGH</tspan><tspan fill="#8b949e">   </tspan><tspan fill="#ffa657" font-weight="bold">2 MEDIUM</tspan><tspan fill="#8b949e">   2 LOW</tspan></text>
 </svg>

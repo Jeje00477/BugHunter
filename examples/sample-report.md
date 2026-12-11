@@ -8,7 +8,7 @@ _2026-12-12 - BugHunter scan (black-box, known-class MVP)_
 https://shop.example.com [200] [nginx, React, Express] [Acme Shop]
 ```
 
-## Confirmed findings (9)
+## Confirmed findings (10)
 - **[HIGH] SSRF (blind, OOB callback)** - param 'url' made the server call our canary c0a1...e9.oast.fun: https://shop.example.com/api/fetch?url=...
   - _Fix:_ Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side.
 - **[HIGH] SSRF (cloud metadata reflected)** - param 'image' fetched http://169.254.169.254/latest/meta-data/ and reflected it: https://shop.example.com/thumbnail?image=...
@@ -19,6 +19,8 @@ https://shop.example.com [200] [nginx, React, Express] [Acme Shop]
   - _Fix:_ Use parameterized queries / prepared statements; never concatenate input into SQL.
 - **[HIGH] Secret in JS bundle (AWS access key id)** - https://shop.example.com/static/app.min.js
   - _Fix:_ Remove the secret from client-side code and rotate it immediately; keep secrets server-side.
+- **[HIGH] Spring actuator /env exposed (leaks config/secrets)** - HTTP 200 at /actuator/env (matched '"propertySources"')
+  - _Fix:_ Disable or auth-gate Spring Boot actuator in production (management.endpoints.web.exposure); /env, /heapdump, /env leak config and secrets.
 - **[MEDIUM] Open redirect** - param 'next' redirects off-site: https://shop.example.com/login?next=https://evil.example/bh
   - _Fix:_ Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host.
 - **[MEDIUM] GraphQL introspection enabled** - https://shop.example.com/api/graphql

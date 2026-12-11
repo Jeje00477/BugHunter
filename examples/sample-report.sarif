@@ -6,7 +6,7 @@
       "tool": {
         "driver": {
           "name": "BugHunter",
-          "version": "1.2.0",
+          "version": "1.3.0",
           "informationUri": "https://github.com/Jeje00477/BugHunter",
           "rules": [
             {
@@ -54,6 +54,16 @@
               "name": "Secret in JS bundle (AWS access key id)",
               "shortDescription": {
                 "text": "Secret in JS bundle (AWS access key id)"
+              },
+              "properties": {
+                "security-severity": "8.0"
+              }
+            },
+            {
+              "id": "spring-actuator-env-exposed-leaks-config-secrets",
+              "name": "Spring actuator /env exposed (leaks config/secrets)",
+              "shortDescription": {
+                "text": "Spring actuator /env exposed (leaks config/secrets)"
               },
               "properties": {
                 "security-severity": "8.0"
@@ -148,6 +158,16 @@
           "level": "error",
           "message": {
             "text": "Secret in JS bundle (AWS access key id) \u2014 https://shop.example.com/static/app.min.js"
+          },
+          "properties": {
+            "severity": "high"
+          }
+        },
+        {
+          "ruleId": "spring-actuator-env-exposed-leaks-config-secrets",
+          "level": "error",
+          "message": {
+            "text": "Spring actuator /env exposed (leaks config/secrets) \u2014 HTTP 200 at /actuator/env (matched '\"propertySources\"')"
           },
           "properties": {
             "severity": "high"

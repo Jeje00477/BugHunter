@@ -1,6 +1,6 @@
 {
   "tool": "BugHunter",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "target": "https://shop.example.com",
   "date": "2026-12-12",
   "fingerprint": "https://shop.example.com [200] [nginx, React, Express] [Acme Shop]",
@@ -9,7 +9,7 @@
   "dast_note": "fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF incl. blind/OOB)",
   "nuclei_error": null,
   "summary": {
-    "high": 5,
+    "high": 6,
     "medium": 2,
     "low": 2
   },
@@ -47,6 +47,13 @@
       "name": "Secret in JS bundle (AWS access key id)",
       "detail": "https://shop.example.com/static/app.min.js",
       "fix": "Remove the secret from client-side code and rotate it immediately; keep secrets server-side.",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "Spring actuator /env exposed (leaks config/secrets)",
+      "detail": "HTTP 200 at /actuator/env (matched '\"propertySources\"')",
+      "fix": "Disable or auth-gate Spring Boot actuator in production (management.endpoints.web.exposure); /env, /heapdump, /env leak config and secrets.",
       "confirmed": true
     },
     {
