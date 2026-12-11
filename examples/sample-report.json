@@ -1,6 +1,6 @@
 {
   "tool": "BugHunter",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "target": "https://shop.example.com",
   "date": "2026-12-12",
   "fingerprint": "https://shop.example.com [200] [nginx, React, Express] [Acme Shop]",
@@ -9,7 +9,7 @@
   "dast_note": "fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF incl. blind/OOB)",
   "nuclei_error": null,
   "summary": {
-    "high": 6,
+    "high": 7,
     "medium": 2,
     "low": 2
   },
@@ -54,6 +54,13 @@
       "name": "Spring actuator /env exposed (leaks config/secrets)",
       "detail": "HTTP 200 at /actuator/env (matched '\"propertySources\"')",
       "fix": "Disable or auth-gate Spring Boot actuator in production (management.endpoints.web.exposure); /env, /heapdump, /env leak config and secrets.",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "IDOR / broken object-level authorization",
+      "detail": "a second user reads another user's object at https://shop.example.com/account?id=1001",
+      "fix": "Enforce per-object authorization on every request (verify the object belongs to the session user); never rely on IDs being unguessable.",
       "confirmed": true
     },
     {

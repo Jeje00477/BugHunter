@@ -6,7 +6,7 @@
       "tool": {
         "driver": {
           "name": "BugHunter",
-          "version": "1.3.0",
+          "version": "1.4.0",
           "informationUri": "https://github.com/Jeje00477/BugHunter",
           "rules": [
             {
@@ -64,6 +64,16 @@
               "name": "Spring actuator /env exposed (leaks config/secrets)",
               "shortDescription": {
                 "text": "Spring actuator /env exposed (leaks config/secrets)"
+              },
+              "properties": {
+                "security-severity": "8.0"
+              }
+            },
+            {
+              "id": "idor-broken-object-level-authorization",
+              "name": "IDOR / broken object-level authorization",
+              "shortDescription": {
+                "text": "IDOR / broken object-level authorization"
               },
               "properties": {
                 "security-severity": "8.0"
@@ -168,6 +178,16 @@
           "level": "error",
           "message": {
             "text": "Spring actuator /env exposed (leaks config/secrets) \u2014 HTTP 200 at /actuator/env (matched '\"propertySources\"')"
+          },
+          "properties": {
+            "severity": "high"
+          }
+        },
+        {
+          "ruleId": "idor-broken-object-level-authorization",
+          "level": "error",
+          "message": {
+            "text": "IDOR / broken object-level authorization \u2014 a second user reads another user's object at https://shop.example.com/account?id=1001"
           },
           "properties": {
             "severity": "high"
