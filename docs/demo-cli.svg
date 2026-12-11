@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 352" font-family="'SF Mono','DejaVu Sans Mono',Consolas,'Liberation Mono',monospace" font-size="14">
+  <rect x="8" y="8" width="844" height="336" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <rect x="8" y="8" width="844" height="38" rx="10" fill="#161b22"/>
+  <rect x="8" y="36" width="844" height="10" fill="#161b22"/>
+  <circle cx="30" cy="27" r="6" fill="#ff5f56"/>
+  <circle cx="50" cy="27" r="6" fill="#ffbd2e"/>
+  <circle cx="70" cy="27" r="6" fill="#27c93f"/>
+  <text x="430" y="32" text-anchor="middle" fill="#8b949e">bughunter — scan</text>
+  <line x1="8" y1="46" x2="852" y2="46" stroke="#30363d"/>
+
+  <text x="24" y="78"><tspan fill="#3fb950">$ </tspan><tspan fill="#e6edf3">bughunter https://shop.example.com --authorized --dast --out report.sarif</tspan></text>
+
+  <rect x="24" y="92" width="560" height="34" rx="6" fill="none" stroke="#39c5cf"/>
+  <text x="40" y="114" fill="#39c5cf">BugHunter v1.0.0  ·  black-box web vulnerability scanner</text>
+
+  <text x="24" y="152"><tspan fill="#39c5cf">[*] </tspan><tspan fill="#adbac7">fingerprint</tspan></text>
+  <text x="24" y="176"><tspan fill="#39c5cf">[*] </tspan><tspan fill="#adbac7">known-class checks (exposed files, headers, cookies, CORS)</tspan></text>
+  <text x="24" y="200"><tspan fill="#39c5cf">[*] </tspan><tspan fill="#adbac7">JS bundle secret scan</tspan></text>
+  <text x="24" y="224"><tspan fill="#39c5cf">[*] </tspan><tspan fill="#adbac7">nuclei templates</tspan></text>
+  <text x="24" y="248"><tspan fill="#39c5cf">[*] </tspan><tspan fill="#adbac7">DAST fuzzing (dalfox XSS + sqlmap SQLi + open-redirect)</tspan></text>
+
+  <text x="24" y="276" fill="#e6edf3">wrote report -&gt; report.sarif</text>
+
+  <text x="24" y="312"><tspan fill="#e6edf3">[=] </tspan><tspan fill="#f85149" font-weight="bold">5 HIGH</tspan><tspan fill="#8b949e">   </tspan><tspan fill="#ffa657" font-weight="bold">1 MEDIUM</tspan><tspan fill="#8b949e">   2 LOW</tspan></text>
+</svg>

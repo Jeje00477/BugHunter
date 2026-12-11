@@ -1,5 +1,7 @@
 # BugHunter
 
+![BugHunter CLI demo](docs/demo-cli.svg)
+
 [![CI](https://github.com/Jeje00477/BugHunter/actions/workflows/ci.yml/badge.svg)](https://github.com/Jeje00477/BugHunter/actions/workflows/ci.yml)
 
 > How it works, end to end: **[ARCHITECTURE.md](ARCHITECTURE.md)**.
