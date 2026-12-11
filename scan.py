@@ -21,6 +21,7 @@ Usage:
 """
 import argparse
 import base64
+import difflib
 import hashlib
 import html as _html
 import json
@@ -36,7 +37,7 @@ import uuid
 from datetime import date
 from urllib.parse import urljoin, urlparse
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -47,6 +48,9 @@ SEV_COLORS = {"critical": "#b00020", "high": "#e03131", "medium": "#f08c00",
 # Authenticated-scan session. Set from CLI; NEVER printed, logged, or written to a report.
 # Only a 12-char hash of it ever surfaces (see _session_fingerprint).
 AUTH = {"cookie": "", "header": ""}
+# A SECOND user's session (set from --cookie-b/--header-b), used only for 2-account IDOR
+# testing: we replay user A's object URLs as user B to catch broken object-level authz.
+AUTH_B = {"cookie": "", "header": ""}
 
 
 def _auth_headers():
@@ -571,6 +575,80 @@ def scan_ssrf(urls, oob=None):
     return hits
 
 
+# --- access control / IDOR (2-account replay) ---
+# object-addressing URLs: a numeric path segment, an *id* query param, or a UUID.
+OBJ_ID_RE = re.compile(r"/\d+(?:/|$)|[?&][^=&]*id[^=&]*=|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-")
+
+
+def _has_object_id(u):
+    """True if the URL addresses a specific object (worth an IDOR replay). Pure."""
+    p = urlparse(u)
+    return bool(OBJ_ID_RE.search(p.path + "?" + p.query))
+
+
+def _session_header_args(sess):
+    """curl -H args for an arbitrary session dict (cookie + one extra header)."""
+    args = []
+    if sess.get("cookie"):
+        args += ["-H", "Cookie: %s" % sess["cookie"]]
+    if sess.get("header"):
+        n, _, v = sess["header"].partition(":")
+        if n.strip():
+            args += ["-H", "%s: %s" % (n.strip(), v.strip())]
+    return args
+
+
+def _probe_as(target, sess):
+    """GET target with the given session; return (status:int, body:str)."""
+    time.sleep(_delay_s())
+    base = ["curl", "-sS", "-m", "12", "-A", "BugHunter-scan"] + _session_header_args(sess)
+    body = run(base + [target], timeout=20)
+    code = run(base + ["-o", "/dev/null", "-w", "%{http_code}", target], timeout=20).strip()
+    try:
+        code = int(code)
+    except ValueError:
+        code = 0
+    return code, (body if not body.startswith("__ERR__") else "")
+
+
+def _idor_signal(code_a, body_a, code_u, body_u, code_b, body_b):
+    """Decide if replaying user A's object as user B proves broken object-level authz.
+    CONFIRMED only when: A got real private data, anon is BLOCKED (so it's not just public),
+    and B (a different user) gets back A's data. Pure -> unit-tested, no network."""
+    def ratio(x, y):
+        return difflib.SequenceMatcher(None, x, y).ratio()
+    if code_a != 200 or len(body_a) < 50:
+        return None  # A didn't receive real private content; nothing to compare against
+    anon_blocked = code_u != 200 or ratio(body_u, body_a) < 0.9
+    if not anon_blocked:
+        return None  # anonymous sees the same thing -> it's public, not an authz bug
+    if code_b == 200 and ratio(body_b, body_a) >= 0.9:
+        return "idor"  # another logged-in user reads A's private object
+    return None
+
+
+def scan_access_control(url):
+    """2-account IDOR: crawl object URLs as user A, replay each as anon + user B; flag when
+    B can read A's private object (anon can't). Needs --cookie-b/--header-b. Non-destructive
+    (GET-only replays). Returns (findings, note)."""
+    if not (AUTH_B["cookie"] or AUTH_B["header"]):
+        return [], "skipped (pass --cookie-b/--header-b for 2-account IDOR testing)"
+    urls = [u for u in collect_urls(url) if _has_object_id(u)][:20]  # shortcut: cap 20 objects
+    if not urls:
+        return [], "no object-addressing URLs found to replay"
+    hits = []
+    for u in urls:
+        ca, ba = _probe_as(u, AUTH)                      # owner (user A)
+        cu, bu = _probe_as(u, {"cookie": "", "header": ""})  # anonymous
+        cb, bb = _probe_as(u, AUTH_B)                    # another user (B)
+        if _idor_signal(ca, ba, cu, bu, cb, bb) == "idor":
+            hits.append({"severity": "high",
+                         "name": "IDOR / broken object-level authorization",
+                         "detail": "a second user reads another user's object at %s" % u[:180],
+                         "confirmed": True})
+    return hits, "replayed %d object URL(s) across 2 accounts" % len(urls)
+
+
 # High-confidence secret patterns only (low false-positive): a hit is a real leaked
 # credential, not a guess. shortcut: no entropy scan, add patterns as needed.
 SECRET_RES = [
@@ -757,6 +835,7 @@ FIXES = [
     ("prometheus metrics", "Bind /metrics to an internal network or require auth; metrics leak internals and sometimes tokens."),
     ("pprof", "Remove or auth-gate Go net/http/pprof debug endpoints in production."),
     ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
+    ("idor", "Enforce per-object authorization on every request (verify the object belongs to the session user); never rely on IDs being unguessable."),
     ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
 ]
 
@@ -982,6 +1061,11 @@ def scan(url, deep, dast=False, oob=None):
     findings += scan_js_secrets(url)
     _log("GraphQL introspection")
     findings += scan_graphql(url)
+    if AUTH_B["cookie"] or AUTH_B["header"]:
+        _log("access-control / IDOR (2-account replay)")
+        ac_findings, ac_note = scan_access_control(url)
+        _log(ac_note)
+        findings += ac_findings
     _log("nuclei templates")
     nuclei_findings, nuclei_err = scan_nuclei(url, deep)
     findings += nuclei_findings
@@ -1142,6 +1226,17 @@ def self_test():
     assert _fix_for("Spring actuator /env exposed (leaks config/secrets)") != FIXES_FALLBACK
     assert _fix_for("OpenAPI spec exposed") != FIXES_FALLBACK
     assert _fix_for("Prometheus metrics exposed") != FIXES_FALLBACK
+    # IDOR 2-account replay: anon blocked + B sees A's data = confirmed; public / B-blocked = none
+    A = "private invoice for user A, total $4210, card ****1234 " * 3
+    assert _idor_signal(200, A, 403, "forbidden", 200, A) == "idor"
+    assert _idor_signal(200, A, 200, A, 200, A) is None        # anon sees it too -> public
+    assert _idor_signal(200, A, 403, "no", 403, "no") is None  # B blocked -> authz works
+    assert _idor_signal(200, A, 302, "", 404, "") is None      # B can't read it
+    assert _idor_signal(404, "", 403, "", 200, "x") is None    # A got no private object
+    assert _has_object_id("https://x.com/users/42/invoice") and _has_object_id("https://x.com/doc?id=7")
+    assert not _has_object_id("https://x.com/about")
+    assert _session_header_args({"cookie": "s=1", "header": "X: y"}) == ["-H", "Cookie: s=1", "-H", "X: y"]
+    assert _fix_for("IDOR / broken object-level authorization") != FIXES_FALLBACK
     # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
     # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
     try:
@@ -1171,14 +1266,19 @@ def live_test():
     fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vuln_testapp.py")
     port = 8899
     proc = subprocess.Popen([sys.executable, fixture, str(port)])
+    AUTH_B["cookie"] = "user=B"          # two accounts for the IDOR replay
+    AUTH["cookie"] = "user=A"
     try:
         time.sleep(2)
         _, _, findings, _, _, _ = scan("http://127.0.0.1:%d" % port, deep=False, dast=True)
         names = [f["name"] for f in findings]
         assert any("Reflected XSS" in n for n in names), "live-test FAILED: DAST missed XSS"
         assert any("SQL injection" in n for n in names), "live-test FAILED: DAST missed SQLi"
-        print("live-test OK (XSS + SQLi both caught end-to-end)")
+        assert any("IDOR" in n for n in names), "live-test FAILED: 2-account replay missed IDOR"
+        print("live-test OK (XSS + SQLi + IDOR all caught end-to-end)")
     finally:
+        AUTH["cookie"] = ""
+        AUTH_B["cookie"] = ""
         proc.terminate()
 
 
@@ -1197,6 +1297,10 @@ def main():
                     help="Cookie header for authenticated scanning (never stored/printed)")
     ap.add_argument("--header", default="",
                     help="extra request header, e.g. 'Authorization: Bearer <token>' (never stored/printed)")
+    ap.add_argument("--cookie-b", default="",
+                    help="a SECOND user's Cookie, enabling 2-account IDOR testing (never stored/printed)")
+    ap.add_argument("--header-b", default="",
+                    help="a SECOND user's auth header for IDOR testing (never stored/printed)")
     ap.add_argument("--out")
     ap.add_argument("--self-test", action="store_true", help="fast offline unit checks")
     ap.add_argument("--live-test", action="store_true",
@@ -1227,6 +1331,8 @@ def main():
 
     AUTH["cookie"] = args.cookie
     AUTH["header"] = args.header
+    AUTH_B["cookie"] = args.cookie_b
+    AUTH_B["header"] = args.header_b
     if args.rate > 0:
         RATE["rps"] = args.rate
     sys.stderr.write(_c(_banner(), CYAN))

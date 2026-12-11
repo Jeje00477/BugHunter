@@ -3,6 +3,7 @@
 Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /search?q=   reflected XSS (raw echo into HTML)
   /item?id=    error-based SQLi (string-concat into a sqlite query)
+  /account?id= IDOR: any logged-in user reads any account (no per-object authz); anon blocked
 Run standalone: python vuln_testapp.py 8899
 """
 import sqlite3
@@ -42,9 +43,20 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, "<html><body>item: %s</body></html>" % rows)
             except Exception as e:
                 self._send(500, "<html><body>SQL error: %s</body></html>" % e)
+        elif u.path == "/account":
+            cookie = self.headers.get("Cookie", "")
+            if "user=" not in cookie:
+                self._send(403, "<html><body>login required</body></html>")
+                return
+            aid = (q.get("id") or ["1001"])[0]
+            # VULN: returns the account regardless of which user is logged in -> IDOR
+            self._send(200, "<html><body>Account %s — holder: Jane Doe, "
+                            "balance: $42,105.00, card ending 1234, "
+                            "SSN ***-**-6789</body></html>" % aid)
         else:
             self._send(200, '<html><body><a href="/search?q=hi">search</a> '
-                            '<a href="/item?id=1">item</a></body></html>')
+                            '<a href="/item?id=1">item</a> '
+                            '<a href="/account?id=1001">account</a></body></html>')
 
 
 if __name__ == "__main__":

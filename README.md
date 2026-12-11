@@ -38,6 +38,7 @@ Give it a URL; it runs authorized, non-destructive checks and writes a report.
 - **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) + **open redirect** (canary-confirmed) + **SSRF** on crawled, in-scope parameters.
 - **SSRF, honestly confirmed** — in-band cloud-metadata reflection (needs no infrastructure) plus **blind SSRF** via `--oob`: a built-in [interactsh](https://github.com/projectdiscovery/interactsh) client (no VPS required) that registers a callback domain, injects a unique canary per parameter, and only reports a finding when the target *actually calls back* (RSA-OAEP + AES-256-CTR, mode verified against the live server).
 - **`--diff old.json`** — re-scan a target and surface only the findings that are **new** since a prior JSON report (continuous monitoring).
+- **2-account IDOR / broken access control** — give it a second user's session (`--cookie-b` / `--header-b`) and it crawls user A's object URLs, then replays each as user B *and* anonymously. It reports a **confirmed** finding only when B can read A's private object while anonymous is blocked — the exact cross-account diff a human pentester does, automated. (Business-logic abuse still needs a human; that stays in the manual packet, honestly.)
 - **`--cookie` / `--header` authenticated scanning** — the session is threaded through every tool so pages behind login are tested. **The credential is never logged or written to the report** — only a 12-char session hash appears, and the subprocess layer is scrubbed so a tool error can't echo the command carrying the token.
 - **Safe on production** — `--rate` caps requests/second across every tool and the scanner's own probes; the crawler's output is scope-filtered so the active fuzzers never touch a third-party host.
 - **Output, 4 formats** — chosen by the `--out` extension: a self-contained styled **HTML** report (inline CSS, no external calls, findings HTML-escaped), **Markdown**, **JSON** (for dashboards), or **SARIF 2.1.0** (uploads straight into **GitHub code scanning** — findings show up in the repo's Security tab). For classes a scanner can't confirm, every format carries a **validation gate** (6 yes/no questions, one *no* = drop it) so a "smell" is never written up as a bug.
@@ -116,6 +117,10 @@ python scan.py https://your-site.com --authorized --dast --oob   # defaults to o
 # Authenticated scan (credentials are never stored in the report)
 python scan.py https://your-site.com --authorized --dast \
   --cookie "session=..." --header "Authorization: Bearer ..."
+
+# 2-account IDOR test: give user A's and user B's sessions
+python scan.py https://your-site.com --authorized \
+  --cookie "session=USER_A" --cookie-b "session=USER_B"
 
 # Re-scan later and show only what's NEW since a prior JSON report
 python scan.py https://your-site.com --authorized --dast --out today.json
