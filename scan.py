@@ -38,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -440,6 +440,32 @@ def scan_jwt():
     for tok in sorted(set(JWT_RE.findall(blob))):
         hits += _analyze_jwt(tok)
     return hits
+
+
+# --- CSRF: POST forms that carry no anti-CSRF token ---
+FORM_RE = re.compile(r"<form\b[^>]*>(.*?)</form>", re.I | re.S)
+CSRF_TOKEN_RE = re.compile(r"""name=["']?[^"'>\s]*(?:csrf|xsrf|_token|authenticity|nonce)""", re.I)
+
+
+def _csrf_gaps(html):
+    """Count POST forms with no hidden anti-CSRF-token field. Pure -> unit-tested.
+    (A lead, not proof: an app may validate via a custom header / SameSite cookie instead.)"""
+    gaps = 0
+    for m in FORM_RE.finditer(html or ""):
+        form = m.group(0)
+        if re.search(r"""method=["']?post""", form, re.I) and not CSRF_TOKEN_RE.search(form):
+            gaps += 1
+    return gaps
+
+
+def scan_csrf(url):
+    _, _, body = http_probe(url)
+    gaps = _csrf_gaps(body)
+    if not gaps:
+        return []
+    return [{"severity": "low", "name": "POST form without anti-CSRF token",
+             "detail": "%d POST form(s) on the page carry no anti-CSRF token field" % gaps,
+             "confirmed": True}]
 
 
 # params whose value is commonly a redirect target
@@ -1044,6 +1070,7 @@ FIXES = [
     ("prometheus metrics", "Bind /metrics to an internal network or require auth; metrics leak internals and sometimes tokens."),
     ("pprof", "Remove or auth-gate Go net/http/pprof debug endpoints in production."),
     ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
+    ("anti-csrf", "Add a per-session anti-CSRF token to state-changing POST forms, or require SameSite=Strict/Lax cookies plus a custom request header."),
     ("jwt", "Use a strong random signing secret (or RS256 with a protected key); reject alg=none and algorithm confusion; set a short exp."),
     ("idor", "Enforce per-object authorization on every request (verify the object belongs to the session user); never rely on IDs being unguessable."),
     ("traversal", "Never build file paths from user input; map fixed IDs to paths server-side and canonicalize + validate against a base directory."),
@@ -1188,6 +1215,21 @@ def _slug(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "finding"
 
 
+# Indicative CVSS v3.1 base score + vector, BANDED BY SEVERITY (not a per-finding vector).
+# Honest: a precise score needs per-finding context; this gives a consistent, labelled band.
+CVSS_BAND = {
+    "critical": (9.8, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"),
+    "high": (8.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N"),
+    "medium": (5.3, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"),
+    "low": (3.1, "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N"),
+    "info": (0.0, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"),
+}
+
+
+def _cvss(sev):
+    return CVSS_BAND.get(sev, CVSS_BAND["info"])
+
+
 # GitHub code scanning reads result.level + rule.properties."security-severity".
 def _sev_to_sarif(sev):
     return {"critical": ("error", "9.5"), "high": ("error", "8.0"),
@@ -1211,8 +1253,11 @@ def build_json_report(url, fp, findings, nuclei_err, deep, dast_note=None):
         "summary": counts,
         "findings": [{"severity": f["severity"], "name": f["name"],
                       "detail": str(f["detail"]), "fix": _fix_for(f["name"]),
+                      "cvss_indicative_score": _cvss(f["severity"])[0],
+                      "cvss_indicative_vector": _cvss(f["severity"])[1],
                       "confirmed": bool(f.get("confirmed"))} for f in confirmed],
-        "disclaimer": "No findings is NOT proof the site is secure.",
+        "disclaimer": "No findings is NOT proof the site is secure. CVSS is indicative "
+                      "(banded by severity) -- score each finding in context before a submission.",
     }
     return json.dumps(doc, indent=2)
 
@@ -1274,6 +1319,8 @@ def scan(url, deep, dast=False, oob=None):
     findings += scan_js_secrets(url)
     _log("GraphQL introspection")
     findings += scan_graphql(url)
+    _log("CSRF (forms without anti-CSRF token)")
+    findings += scan_csrf(url)
     if AUTH["cookie"] or AUTH["header"]:
         _log("JWT analysis (supplied session token)")
         findings += scan_jwt()
@@ -1485,6 +1532,18 @@ def self_test():
     assert not _is_ssti("Hello {{7919*7907}}!", "62615533")
     assert _ssti_candidates(["https://x.com/p?name=a&z=1"]) == [("https://x.com/p?name=a&z=1", "name")]
     assert _fix_for("Server-side template injection (SSTI)") != FIXES_FALLBACK
+    # CSRF: POST form without a token -> gap; token present or GET form -> none
+    assert _csrf_gaps('<form method="post"><input name="email"></form>') == 1
+    assert _csrf_gaps('<form method="post"><input type="hidden" name="csrf_token"></form>') == 0
+    assert _csrf_gaps('<form method="get"><input name="q"></form>') == 0
+    assert _fix_for("POST form without anti-CSRF token") != FIXES_FALLBACK
+    # CVSS banding: higher severity -> higher indicative score, vector string present
+    assert _cvss("critical")[0] > _cvss("high")[0] > _cvss("medium")[0] > _cvss("low")[0]
+    assert _cvss("high")[1].startswith("CVSS:3.1/")
+    jc = json.loads(build_json_report("http://x", "fp",
+        [{"severity": "high", "name": "SQL injection (sqlmap)", "detail": "p", "confirmed": True}],
+        None, False))
+    assert jc["findings"][0]["cvss_indicative_score"] == 8.1 and "indicative" in jc["disclaimer"].lower()
     # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
     # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
     try:
