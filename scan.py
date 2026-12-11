@@ -23,6 +23,7 @@ import argparse
 import base64
 import difflib
 import hashlib
+import hmac
 import html as _html
 import json
 import os
@@ -37,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -379,6 +380,66 @@ def scan_graphql(url):
             return [{"severity": "medium", "name": "GraphQL introspection enabled",
                      "detail": url.rstrip("/") + path, "confirmed": True}]
     return []  # shortcut: stop at the first exposed endpoint; most apps mount one
+
+
+# --- JWT weakness analysis (offline, on the supplied session token) ---
+JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
+# small list of secrets seen in tutorials/boilerplate; a hit means tokens are forgeable.
+JWT_WEAK_SECRETS = ["secret", "password", "123456", "changeme", "jwt", "admin", "key",
+                    "your-256-bit-secret", "your_jwt_secret", "secretkey", "test",
+                    "s3cr3t", "supersecret", "token", "private"]
+_JWT_HASH = {"hs256": hashlib.sha256, "hs384": hashlib.sha384, "hs512": hashlib.sha512}
+
+
+def _b64url_json(seg):
+    return json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+
+
+def _analyze_jwt(token):
+    """Offline checks on a JWT: alg=none, a crackable HMAC secret, and missing exp. All are
+    confirmable from the token alone (no forged request sent). Pure -> unit-tested."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return []
+    try:
+        header = _b64url_json(parts[0])
+        payload = _b64url_json(parts[1])
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    out = []
+    alg = str(header.get("alg", "")).lower()
+    if alg == "none":
+        out.append({"severity": "high", "name": "JWT issued with alg=none (no signature)",
+                    "detail": "the token carries no signature; the server may accept forged tokens",
+                    "confirmed": True})
+    elif alg in _JWT_HASH:
+        signing = (parts[0] + "." + parts[1]).encode()
+        for secret in JWT_WEAK_SECRETS:
+            mac = base64.urlsafe_b64encode(
+                hmac.new(secret.encode(), signing, _JWT_HASH[alg]).digest()).rstrip(b"=").decode()
+            if hmac.compare_digest(mac, parts[2]):
+                out.append({"severity": "critical",
+                            "name": "JWT signed with a weak/guessable secret '%s'" % secret,
+                            "detail": "the HMAC secret was recovered; any token can be forged",
+                            "confirmed": True})
+                break
+    if "exp" not in payload:
+        out.append({"severity": "low", "name": "JWT has no exp (expiry) claim",
+                    "detail": "tokens never expire; a leaked token is valid forever",
+                    "confirmed": True})
+    return out
+
+
+def scan_jwt():
+    """Analyze any JWT in the supplied --cookie/--header session (no network, no forged
+    request). The token value itself is never written to output (only the finding)."""
+    blob = "%s %s" % (AUTH.get("cookie", ""), AUTH.get("header", ""))
+    hits = []
+    for tok in sorted(set(JWT_RE.findall(blob))):
+        hits += _analyze_jwt(tok)
+    return hits
 
 
 # params whose value is commonly a redirect target
@@ -936,6 +997,7 @@ FIXES = [
     ("prometheus metrics", "Bind /metrics to an internal network or require auth; metrics leak internals and sometimes tokens."),
     ("pprof", "Remove or auth-gate Go net/http/pprof debug endpoints in production."),
     ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
+    ("jwt", "Use a strong random signing secret (or RS256 with a protected key); reject alg=none and algorithm confusion; set a short exp."),
     ("idor", "Enforce per-object authorization on every request (verify the object belongs to the session user); never rely on IDs being unguessable."),
     ("traversal", "Never build file paths from user input; map fixed IDs to paths server-side and canonicalize + validate against a base directory."),
     ("command injection", "Never pass user input to a shell; use parameterized process APIs (no shell=True), allowlist inputs, and reject shell metacharacters."),
@@ -1164,6 +1226,9 @@ def scan(url, deep, dast=False, oob=None):
     findings += scan_js_secrets(url)
     _log("GraphQL introspection")
     findings += scan_graphql(url)
+    if AUTH["cookie"] or AUTH["header"]:
+        _log("JWT analysis (supplied session token)")
+        findings += scan_jwt()
     if AUTH_B["cookie"] or AUTH_B["header"]:
         _log("access-control / IDOR (2-account replay)")
         ac_findings, ac_note = scan_access_control(url)
@@ -1352,6 +1417,21 @@ def self_test():
     assert _cmdi_candidates(["https://x.com/p?q=1"]) == []
     assert all("DOM" not in t.replace("DOM", "c.oast.fun") for t in CMDI_PAYLOADS)
     assert _fix_for("Blind OS command injection (OOB)") != FIXES_FALLBACK
+    # JWT analysis: crackable HMAC secret -> critical; alg=none -> high; missing exp -> low
+    def _mkjwt(hdr, pay, secret):
+        h = base64.urlsafe_b64encode(json.dumps(hdr).encode()).rstrip(b"=").decode()
+        p = base64.urlsafe_b64encode(json.dumps(pay).encode()).rstrip(b"=").decode()
+        s = (base64.urlsafe_b64encode(hmac.new(secret.encode(), (h + "." + p).encode(),
+             hashlib.sha256).digest()).rstrip(b"=").decode()) if secret else ""
+        return "%s.%s.%s" % (h, p, s)
+    weak = _analyze_jwt(_mkjwt({"alg": "HS256"}, {"sub": "1", "exp": 9999999999}, "secret"))
+    assert any("weak" in f["name"].lower() and f["severity"] == "critical" for f in weak)
+    none = _analyze_jwt(_mkjwt({"alg": "none"}, {"sub": "1", "exp": 9999999999}, ""))
+    assert any("alg=none" in f["name"].lower() for f in none)
+    strong = _analyze_jwt(_mkjwt({"alg": "HS256"}, {"sub": "1"}, "Zx9_qW3rT6yU8iO0pL2kJ4hG6fD1sA7m"))
+    assert [f["name"] for f in strong] == ["JWT has no exp (expiry) claim"]  # strong secret not cracked
+    assert _analyze_jwt("not-a-jwt") == []
+    assert _fix_for("JWT signed with a weak/guessable secret 'secret'") != FIXES_FALLBACK
     # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
     # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
     try:
