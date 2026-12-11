@@ -36,7 +36,7 @@ import uuid
 from datetime import date
 from urllib.parse import urljoin, urlparse
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -255,6 +255,44 @@ def scan_exposed(url):
         hit = _exposed_hit(path, marker, code, body, bogus_code, bogus_body)
         if hit:
             hits.append(hit)
+    return hits
+
+
+# API docs + management/debug endpoints that leak attack surface or config when public.
+# (path, body marker, severity, finding name). Markers are distinctive to keep FP low.
+API_SURFACE = [
+    ("/swagger-ui.html", "swagger ui", "medium", "Swagger UI exposed"),
+    ("/v3/api-docs", '"openapi"', "medium", "OpenAPI spec exposed"),
+    ("/openapi.json", '"openapi"', "medium", "OpenAPI spec exposed"),
+    ("/swagger.json", '"swagger"', "medium", "Swagger spec exposed"),
+    ("/actuator", '"_links"', "medium", "Spring Boot actuator exposed"),
+    ("/actuator/env", '"propertySources"', "high", "Spring actuator /env exposed (leaks config/secrets)"),
+    ("/metrics", "# HELP ", "medium", "Prometheus metrics exposed"),
+    ("/debug/pprof/", "Types of profiles available", "medium", "Go pprof debug endpoint exposed"),
+]
+
+
+def _api_hit(marker, code, body, bogus_code, bogus_body):
+    """True if a path really serves its API/mgmt content (200 + distinctive marker) and
+    isn't just the server's catch-all page for any path. Pure, so it's unit-tested."""
+    if code != 200 or not body:
+        return False
+    if code == bogus_code and body == bogus_body:
+        return False
+    return marker.lower() in body.lower()
+
+
+def scan_api_exposure(url):
+    """Probe common API-doc / management / debug endpoints; confirm by a distinctive marker
+    (catch-all-200 guarded, like scan_exposed). Non-destructive (one GET per path)."""
+    bogus_code, _, bogus_body = http_probe(url, "/bughunter-no-such-path-9183x")
+    hits = []
+    for path, marker, sev, name in API_SURFACE:
+        code, _, body = http_probe(url, path)
+        if _api_hit(marker, code, body, bogus_code, bogus_body):
+            hits.append({"severity": sev, "name": name,
+                         "detail": "HTTP 200 at %s (matched %r)" % (path, marker),
+                         "confirmed": True})
     return hits
 
 
@@ -713,6 +751,11 @@ FIXES = [
     ("sql injection", "Use parameterized queries / prepared statements; never concatenate input into SQL."),
     ("secret in js", "Remove the secret from client-side code and rotate it immediately; keep secrets server-side."),
     ("graphql introspection", "Disable introspection in production (or require auth for it); it hands an attacker your full API schema."),
+    ("actuator", "Disable or auth-gate Spring Boot actuator in production (management.endpoints.web.exposure); /env, /heapdump, /env leak config and secrets."),
+    ("openapi", "Don't serve API specs publicly in production, or require auth; they map your whole attack surface."),
+    ("swagger", "Don't serve API docs/specs publicly in production, or require auth; they map your whole attack surface."),
+    ("prometheus metrics", "Bind /metrics to an internal network or require auth; metrics leak internals and sometimes tokens."),
+    ("pprof", "Remove or auth-gate Go net/http/pprof debug endpoints in production."),
     ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
     ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
 ]
@@ -933,6 +976,8 @@ def scan(url, deep, dast=False, oob=None):
     fp = fingerprint(url)
     _log("known-class checks (exposed files, headers, cookies, CORS)")
     findings = scan_exposed(url) + scan_headers(url) + scan_cookies(url) + scan_cors(url)
+    _log("API surface (swagger/actuator/metrics/pprof)")
+    findings += scan_api_exposure(url)
     _log("JS bundle secret scan")
     findings += scan_js_secrets(url)
     _log("GraphQL introspection")
@@ -1089,6 +1134,14 @@ def self_test():
     assert not _is_introspection('{"data":null}')
     assert not _is_introspection("<html>login</html>")
     assert _fix_for("GraphQL introspection enabled") != FIXES_FALLBACK
+    # API-surface exposure: marker present at 200 -> hit; wrong page / catch-all / 404 -> none
+    assert _api_hit('"openapi"', 200, '{"openapi":"3.0.1","paths":{}}', 404, "nf")
+    assert not _api_hit('"openapi"', 200, "<html>home</html>", 404, "nf")
+    assert not _api_hit('"openapi"', 200, "X", 200, "X")  # catch-all 200 == bogus page
+    assert not _api_hit('"openapi"', 404, "", 404, "")
+    assert _fix_for("Spring actuator /env exposed (leaks config/secrets)") != FIXES_FALLBACK
+    assert _fix_for("OpenAPI spec exposed") != FIXES_FALLBACK
+    assert _fix_for("Prometheus metrics exposed") != FIXES_FALLBACK
     # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
     # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
     try:
