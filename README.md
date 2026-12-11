@@ -32,7 +32,8 @@ Give it a URL; it runs authorized, non-destructive checks and writes a report.
 - **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) on crawled, in-scope parameters.
 - **`--cookie` / `--header` authenticated scanning** — the session is threaded through every tool so pages behind login are tested. **The credential is never logged or written to the report** — only a 12-char session hash appears, and the subprocess layer is scrubbed so a tool error can't echo the command carrying the token.
 - **Safe on production** — `--rate` caps requests/second across every tool and the scanner's own probes; the crawler's output is scope-filtered so the active fuzzers never touch a third-party host.
-- **Output** — a self-contained, styled **HTML** report (inline CSS, no external calls, findings HTML-escaped) or **Markdown**, chosen by the `--out` extension. For classes a scanner can't confirm, it emits a **validation gate** (6 yes/no questions, one *no* = drop it) so a "smell" is never written up as a bug.
+- **Output, 4 formats** — chosen by the `--out` extension: a self-contained styled **HTML** report (inline CSS, no external calls, findings HTML-escaped), **Markdown**, **JSON** (for dashboards), or **SARIF 2.1.0** (uploads straight into **GitHub code scanning** — findings show up in the repo's Security tab). For classes a scanner can't confirm, every format carries a **validation gate** (6 yes/no questions, one *no* = drop it) so a "smell" is never written up as a bug.
+- **CI gate** — `--fail-on high` (or `critical`/`medium`/`low`) exits non-zero when a confirmed finding reaches that severity, so a pipeline can block a deploy on it.
 
 ### 2. `regression_leads.py` + `sibling_analysis.py` — regression hunting (white-box)
 
@@ -44,8 +45,8 @@ A project's freshest security fixes mark the surface nobody has re-reviewed — 
 
 ```
                       ┌─────────────── scan.py (black-box) ───────────────┐
-   target URL ──────▶ │ fingerprint → known-class → --dast fuzz → report  │ ──▶ HTML / Markdown
-                      │   httpx        nuclei/curl    dalfox+sqlmap        │     + validation gate
+   target URL ──────▶ │ fingerprint → known-class → --dast fuzz → report  │ ──▶ HTML / MD / JSON / SARIF
+                      │   httpx        nuclei/curl    dalfox+sqlmap        │     + validation gate + CI gate
                       └───────────────────────────────────────────────────┘
                       ┌──────── regression pipeline (white-box) ──────────┐
    owner/repo ──────▶ │ Stage 1 rank fixes → Stage 2 sibling call-sites   │ ──▶ ranked A→B leads
@@ -113,8 +114,26 @@ python sibling_analysis.py discourse/discourse --sha <commit> --src <local-clone
 
 - [`examples/sample-report.html`](examples/sample-report.html) — a full styled report (open in a browser).
 - [`examples/sample-report.md`](examples/sample-report.md) — the same scan in Markdown.
+- [`examples/sample-report.json`](examples/sample-report.json) / [`examples/sample-report.sarif`](examples/sample-report.sarif) — the same scan as machine-readable JSON and as SARIF for GitHub code scanning.
 - [`examples/juiceshop-findings.md`](examples/juiceshop-findings.md) — a hands-on manual hunt: 5 bugs fully exploited on OWASP Juice Shop (an intentionally vulnerable lab, run locally), including a SQLi auth bypass and a poison-null-byte filter bypass. Shows the gap automated scanning leaves and a human fills.
 - [`examples/regression-sibling-packet.md`](examples/regression-sibling-packet.md) — the Stage-2 output on Discourse #47111.
+
+### Use in CI / GitHub code scanning
+
+Produce SARIF and upload it so findings land in the repo's **Security → Code scanning** tab:
+
+```yaml
+- run: python scan.py https://staging.your-site.com --authorized --dast --out results.sarif
+- uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: results.sarif
+```
+
+Or gate a pipeline directly — this step fails the job on any confirmed high+ finding:
+
+```bash
+python scan.py https://staging.your-site.com --authorized --dast --fail-on high
+```
 
 ---
 
@@ -155,8 +174,7 @@ This is defensive, white-hat tooling.
 
 ## Roadmap
 
-- [ ] JSON / SARIF output (CI ingestion)
-- [ ] GitHub Action wrapper
+- [x] JSON / SARIF output (CI ingestion) + `--fail-on` CI gate
 - [ ] Scan history + diffing (re-scan a target, surface only what changed)
 - [ ] More classes: SSRF, open redirect, secrets in JS bundles
 - [ ] Form-based login automation (today: supply a cookie/bearer)

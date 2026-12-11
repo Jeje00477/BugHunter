@@ -1,0 +1,60 @@
+{
+  "tool": "BugHunter",
+  "version": "0.3.0",
+  "target": "http://127.0.0.1:8899",
+  "date": "2026-12-11",
+  "fingerprint": "http://127.0.0.1:8899 [200] [Python:3.13.0]",
+  "authenticated_session": null,
+  "deep": false,
+  "dast_note": "fuzzed 2 parameterized URL(s) (dalfox XSS + sqlmap SQLi)",
+  "nuclei_error": null,
+  "summary": {
+    "high": 5,
+    "low": 1
+  },
+  "findings": [
+    {
+      "severity": "high",
+      "name": "Reflected XSS (dalfox)",
+      "detail": "[POC][V][GET][inHTML-URL] http://127.0.0.1:8899/search?q=hi%3E%3Cembed+src%3Djavascript%3Aalert%281%29+class%3Ddalfox%3E%3C%2Fembed%3E",
+      "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "Reflected XSS (dalfox)",
+      "detail": "[POC][V][GET][headless] http://127.0.0.1:8899/search?q=javascript%3Aalert%281%29",
+      "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "Reflected XSS (dalfox)",
+      "detail": "[POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Cimg%2Fsrc%2Fonerror%3D.1%7Calert%601%60%3E",
+      "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "Reflected XSS (dalfox)",
+      "detail": "[POC][V][GET][headless] http://127.0.0.1:8899/search?q=%3Balert%281%29%3B",
+      "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "SQL injection (sqlmap)",
+      "detail": "Parameter: id (GET)",
+      "fix": "Use parameterized queries / prepared statements; never concatenate input into SQL.",
+      "confirmed": true
+    },
+    {
+      "severity": "low",
+      "name": "Missing security headers",
+      "detail": "CSP (reduces XSS impact); HSTS (forces HTTPS); clickjacking protection; MIME-sniff protection",
+      "fix": "Set the missing headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options) at the server/app.",
+      "confirmed": true
+    }
+  ],
+  "disclaimer": "No findings is NOT proof the site is secure."
+}

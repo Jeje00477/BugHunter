@@ -33,6 +33,8 @@ import time
 from datetime import date
 from urllib.parse import urlparse
 
+__version__ = "0.3.0"
+
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
 SEV_COLORS = {"critical": "#b00020", "high": "#e03131", "medium": "#f08c00",
@@ -531,6 +533,71 @@ def build_html_report(url, fp, findings, nuclei_err, deep, dast_note=None):
                         "packet": _html.escape(claude_packet(url, fp))}
 
 
+def _slug(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "finding"
+
+
+# GitHub code scanning reads result.level + rule.properties."security-severity".
+def _sev_to_sarif(sev):
+    return {"critical": ("error", "9.5"), "high": ("error", "8.0"),
+            "medium": ("warning", "5.0"), "low": ("note", "2.0"),
+            "info": ("note", "0.0")}.get(sev, ("note", "0.0"))
+
+
+def build_json_report(url, fp, findings, nuclei_err, deep, dast_note=None):
+    """Machine-readable findings for dashboards / CI (no credentials, only a session hash)."""
+    findings = sorted(findings, key=lambda f: SEV_ORDER.get(f["severity"], 9))
+    confirmed = [f for f in findings if f.get("confirmed")]
+    counts = {}
+    for f in confirmed:
+        counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+    doc = {
+        "tool": "BugHunter", "version": __version__,
+        "target": url, "date": date.today().isoformat(), "fingerprint": fp,
+        "authenticated_session": _session_fingerprint() or None,
+        "deep": deep, "dast_note": dast_note,
+        "nuclei_error": (nuclei_err.replace("__ERR__", "").strip() if nuclei_err else None),
+        "summary": counts,
+        "findings": [{"severity": f["severity"], "name": f["name"],
+                      "detail": str(f["detail"]), "fix": _fix_for(f["name"]),
+                      "confirmed": bool(f.get("confirmed"))} for f in confirmed],
+        "disclaimer": "No findings is NOT proof the site is secure.",
+    }
+    return json.dumps(doc, indent=2)
+
+
+def build_sarif_report(url, fp, findings, nuclei_err, deep, dast_note=None):
+    """SARIF 2.1.0 so findings upload to GitHub code scanning (the repo's Security tab)."""
+    confirmed = [f for f in findings if f.get("confirmed")]
+    rules, rule_ids, results = [], set(), []
+    for f in confirmed:
+        rid = _slug(f["name"])
+        level, secsev = _sev_to_sarif(f["severity"])
+        if rid not in rule_ids:
+            rule_ids.add(rid)
+            rules.append({"id": rid, "name": f["name"],
+                          "shortDescription": {"text": f["name"]},
+                          "properties": {"security-severity": secsev}})
+        results.append({"ruleId": rid, "level": level,
+                        "message": {"text": "%s — %s" % (f["name"], f["detail"])},
+                        "properties": {"severity": f["severity"]}})
+    doc = {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [{"tool": {"driver": {
+            "name": "BugHunter", "version": __version__,
+            "informationUri": "https://github.com/Jeje00477/BugHunter",
+            "rules": rules}}, "results": results}],
+    }
+    return json.dumps(doc, indent=2)
+
+
+def _gate_triggered(findings, threshold):
+    """True if any CONFIRMED finding is at or above `threshold` severity (for CI exit codes)."""
+    thr = SEV_ORDER.get(threshold, 9)
+    return any(f.get("confirmed") and SEV_ORDER.get(f["severity"], 9) <= thr for f in findings)
+
+
 def scan(url, deep, dast=False):
     fp = fingerprint(url)
     findings = scan_exposed(url) + scan_headers(url) + scan_cookies(url) + scan_cors(url)
@@ -618,6 +685,35 @@ def self_test():
     # rate -> delays
     assert _delay_ms() >= 1 and _delay_s() > 0 and _rl_args() == ["-rl", str(RATE["rps"])]
     assert 1 <= _dalfox_workers() <= 100
+    # JSON report: valid JSON, counts confirmed findings, carries a fix, never leaks the cookie
+    AUTH["cookie"] = "sid=SECRETVAL"
+    try:
+        j = json.loads(build_json_report("http://x", "fp",
+            [{"severity": "high", "name": "SQL injection (sqlmap)", "detail": "p", "confirmed": True}],
+            None, False, "note"))
+        assert j["summary"] == {"high": 1} and len(j["findings"]) == 1
+        assert j["findings"][0]["fix"] and "SECRETVAL" not in json.dumps(j)
+        assert j["authenticated_session"] and len(j["authenticated_session"]) == 12
+    finally:
+        AUTH["cookie"] = ""
+    # SARIF: 2.1.0, one result per confirmed finding, rules deduped, severity -> level map
+    s = json.loads(build_sarif_report("http://x", "fp",
+        [{"severity": "high", "name": "Reflected XSS (dalfox)", "detail": "d", "confirmed": True},
+         {"severity": "high", "name": "Reflected XSS (dalfox)", "detail": "d2", "confirmed": True},
+         {"severity": "low", "name": "Missing security headers", "detail": "d", "confirmed": True}],
+        None, False))
+    run0 = s["runs"][0]
+    assert s["version"] == "2.1.0" and len(run0["results"]) == 3
+    assert len(run0["tool"]["driver"]["rules"]) == 2  # the two XSS rows collapse to one rule
+    levels = {r["ruleId"]: r["level"] for r in run0["results"]}
+    assert levels["reflected-xss-dalfox"] == "error" and levels["missing-security-headers"] == "note"
+    # CI gate: fires at/above threshold, silent below, empty never fires
+    gf = [{"severity": "high", "name": "H", "detail": "d", "confirmed": True}]
+    assert _gate_triggered(gf, "high") and _gate_triggered(gf, "medium")
+    assert not _gate_triggered(gf, "critical")
+    assert not _gate_triggered([{"severity": "low", "name": "L", "detail": "d", "confirmed": True}], "high")
+    assert not _gate_triggered([], "low")
+    assert _slug("Exposed sensitive file /.env") == "exposed-sensitive-file-env"
     print("self-test OK")
 
 
@@ -658,6 +754,8 @@ def main():
     ap.add_argument("--self-test", action="store_true", help="fast offline unit checks")
     ap.add_argument("--live-test", action="store_true",
                     help="end-to-end check against the bundled local vuln app")
+    ap.add_argument("--fail-on", choices=["critical", "high", "medium", "low"],
+                    help="exit 1 if a confirmed finding at or above this severity is found (CI gate)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -680,7 +778,12 @@ def main():
     if args.rate > 0:
         RATE["rps"] = args.rate
     result = scan(args.url, args.deep, args.dast)
-    if args.out and args.out.lower().endswith((".html", ".htm")):
+    low = (args.out or "").lower()
+    if low.endswith(".json"):
+        report = build_json_report(*result)
+    elif low.endswith(".sarif"):
+        report = build_sarif_report(*result)
+    elif low.endswith((".html", ".htm")):
         report = build_html_report(*result)
     else:
         report = build_report(*result)
@@ -690,6 +793,10 @@ def main():
         print("wrote report -> %s" % args.out)
     else:
         print(report)
+    if args.fail_on and _gate_triggered(result[2], args.fail_on):
+        print("FAIL: a confirmed finding is at or above '%s' severity." % args.fail_on,
+              file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
