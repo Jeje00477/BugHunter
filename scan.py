@@ -33,7 +33,7 @@ import time
 from datetime import date
 from urllib.parse import urljoin, urlparse
 
-__version__ = "0.4.0"
+__version__ = "1.0.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -304,6 +304,60 @@ def scan_cors(url):
     return _cors_finding(out)
 
 
+# params whose value is commonly a redirect target
+REDIR_PARAMS = {"next", "url", "redirect", "redir", "return", "returnurl", "dest",
+                "destination", "continue", "goto", "target", "rurl", "u"}
+CANARY_HOST = "evil.example"
+CANARY = "https://" + CANARY_HOST + "/bh"
+
+
+def _redirect_candidates(urls):
+    """(url, param) pairs worth testing for open redirect. Pure -> unit-tested."""
+    out = []
+    for u in urls:
+        for pair in urlparse(u).query.split("&"):
+            k = pair.split("=", 1)[0]
+            if k.lower() in REDIR_PARAMS:
+                out.append((u, k))
+    return out
+
+
+def _set_param(u, key, val):
+    p = urlparse(u)
+    pairs = [("%s=%s" % (k0, val) if k0.lower() == key.lower() else pair)
+             for pair in p.query.split("&") for k0 in [pair.split("=", 1)[0]]]
+    return p._replace(query="&".join(pairs)).geturl()
+
+
+def _is_open_redirect(location, canary_host=CANARY_HOST):
+    """True only if the Location header actually redirects to our canary HOST
+    (not merely contains it as a path/param) -- avoids false positives."""
+    loc = (location or "").strip().lower()
+    return (loc.startswith("http://" + canary_host) or loc.startswith("https://" + canary_host)
+            or loc.startswith("//" + canary_host))
+
+
+def scan_open_redirect(urls):
+    """ACTIVE: set redirect-looking params to an external canary; flag if the server
+    actually 3xx-redirects there. Non-destructive (one GET per candidate)."""
+    hits = []
+    for u, k in _redirect_candidates(urls):
+        time.sleep(_delay_s())
+        target = _set_param(u, k, CANARY)
+        hdr = run(["curl", "-sS", "-m", "12", "-D", "-", "-o", "/dev/null",
+                   "-A", "BugHunter-scan"] + _header_args() + [target], timeout=20)
+        loc = ""
+        for line in hdr.splitlines():
+            if line.lower().startswith("location:"):
+                loc = line.split(":", 1)[1].strip()
+                break
+        if _is_open_redirect(loc):
+            hits.append({"severity": "medium", "name": "Open redirect",
+                         "detail": "param '%s' redirects off-site: %s" % (k, target[:200]),
+                         "confirmed": True})
+    return hits
+
+
 # High-confidence secret patterns only (low false-positive): a hit is a real leaked
 # credential, not a guess. shortcut: no entropy scan, add patterns as needed.
 SECRET_RES = [
@@ -425,7 +479,7 @@ def scan_dast(url):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(urls))
-        findings = []
+        findings = scan_open_redirect(urls)
         dfx = run([GOBIN + "/dalfox.exe", "file", path, "--format", "plain",
                    "--no-color", "--no-spinner", "--worker", str(_dalfox_workers())]
                   + _header_args(), timeout=600)
@@ -436,7 +490,8 @@ def scan_dast(url):
                     "--flush-session", "--delay=%s" % _delay_s()] + _sqlmap_auth(), timeout=900)
         if not smap.startswith("__ERR__"):
             findings += _parse_sqlmap(smap)
-        return findings, "fuzzed %d parameterized URL(s) (dalfox XSS + sqlmap SQLi)" % len(urls)
+        return findings, ("fuzzed %d parameterized URL(s) "
+                          "(dalfox XSS + sqlmap SQLi + open-redirect)" % len(urls))
     finally:
         try:
             os.remove(path)
@@ -482,6 +537,7 @@ FIXES = [
     ("reflected xss", "Context-encode all user input on output and add a strict Content-Security-Policy."),
     ("sql injection", "Use parameterized queries / prepared statements; never concatenate input into SQL."),
     ("secret in js", "Remove the secret from client-side code and rotate it immediately; keep secrets server-side."),
+    ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
 ]
 
 
@@ -810,6 +866,14 @@ def self_test():
     assert _js_urls("https://x.com/a", '<script src="/s/app.js"></script>') == ["https://x.com/s/app.js"]
     assert _js_urls("https://x.com/a", '<script src="https://cdn.other.com/x.js"></script>') == []
     assert _fix_for("Secret in JS bundle (AWS access key id)") != FIXES_FALLBACK
+    # open redirect: only redirect-looking params are candidates; canary HOST match only
+    assert _redirect_candidates(["https://x.com/go?next=/a&q=1"]) == [("https://x.com/go?next=/a&q=1", "next")]
+    assert _redirect_candidates(["https://x.com/p?q=1"]) == []
+    assert _set_param("https://x.com/go?next=/a&q=1", "next", "E") == "https://x.com/go?next=E&q=1"
+    assert _is_open_redirect("https://evil.example/bh") and _is_open_redirect("//evil.example/x")
+    assert not _is_open_redirect("https://x.com/?u=https://evil.example")  # canary only in a param
+    assert not _is_open_redirect("/local/path")
+    assert _fix_for("Open redirect") != FIXES_FALLBACK
     print("self-test OK")
 
 
