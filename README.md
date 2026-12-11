@@ -34,7 +34,8 @@ Give it a URL; it runs authorized, non-destructive checks and writes a report.
 
 - **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection, and **leaked credentials in first-party JS bundles** (high-confidence patterns: AWS/Google/Slack/Stripe/GitHub keys, private keys).
 - **Readable CLI** — a banner, per-stage progress, and a colour-coded severity summary printed to **stderr** (so `--out`/piped JSON/SARIF on stdout stays clean); honours `NO_COLOR` and plain pipes.
-- **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) + **open redirect** (canary-confirmed) on crawled, in-scope parameters.
+- **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) + **open redirect** (canary-confirmed) + **SSRF** on crawled, in-scope parameters.
+- **SSRF, honestly confirmed** — in-band cloud-metadata reflection (needs no infrastructure) plus **blind SSRF** via `--oob`: a built-in [interactsh](https://github.com/projectdiscovery/interactsh) client (no VPS required) that registers a callback domain, injects a unique canary per parameter, and only reports a finding when the target *actually calls back* (RSA-OAEP + AES-256-CTR, mode verified against the live server).
 - **`--diff old.json`** — re-scan a target and surface only the findings that are **new** since a prior JSON report (continuous monitoring).
 - **`--cookie` / `--header` authenticated scanning** — the session is threaded through every tool so pages behind login are tested. **The credential is never logged or written to the report** — only a 12-char session hash appears, and the subprocess layer is scrubbed so a tool error can't echo the command carrying the token.
 - **Safe on production** — `--rate` caps requests/second across every tool and the scanner's own probes; the crawler's output is scope-filtered so the active fuzzers never touch a third-party host.
@@ -107,6 +108,9 @@ python scan.py https://your-site.com --authorized --out report.md
 
 # Full scan: active XSS/SQLi fuzzing, polite rate, styled HTML
 python scan.py https://your-site.com --authorized --dast --rate 20 --out report.html
+
+# Add blind-SSRF detection via a public out-of-band collaborator (no VPS needed)
+python scan.py https://your-site.com --authorized --dast --oob   # defaults to oast.fun
 
 # Authenticated scan (credentials are never stored in the report)
 python scan.py https://your-site.com --authorized --dast \
@@ -193,7 +197,7 @@ This is defensive, white-hat tooling.
 - [x] Secrets in first-party JS bundles · open redirect
 - [x] Scan history + diffing (`--diff`)
 - [x] `pip install` + `bughunter` command
-- [ ] SSRF (needs an out-of-band collaborator to confirm honestly)
+- [x] SSRF — in-band (cloud-metadata) + blind via built-in OOB collaborator (`--oob`)
 - [ ] Form-based login automation (today: supply a cookie/bearer)
 
 ---

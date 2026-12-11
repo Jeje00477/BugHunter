@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bughunter"
-version = "1.0.0"
+version = "1.1.0"
 description = "Black-box web vulnerability scanner that turns a URL into an honest report (HTML/MD/JSON/SARIF), plus a white-box regression-hunting pipeline."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +13,10 @@ keywords = ["security", "scanner", "dast", "sarif", "bug-bounty", "appsec"]
 # The scanner itself is pure stdlib; sqlmap powers --dast SQLi. The other scanners
 # (httpx, nuclei, katana, dalfox) are Go binaries installed separately (see README).
 dependencies = ["sqlmap"]
+
+# Blind-SSRF OOB confirmation (--oob) needs `cryptography`; everything else runs without it.
+[project.optional-dependencies]
+oob = ["cryptography>=41"]
 
 [project.urls]
 Homepage = "https://github.com/Jeje00477/BugHunter"

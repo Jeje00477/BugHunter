@@ -20,20 +20,23 @@ Usage:
   python scan.py --self-test
 """
 import argparse
+import base64
 import hashlib
 import html as _html
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import date
 from urllib.parse import urljoin, urlparse
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -358,6 +361,146 @@ def scan_open_redirect(urls):
     return hits
 
 
+# --- SSRF (server-side request forgery) ---
+# params whose value is commonly a URL the server fetches. Broad is fine: we only ever
+# report CONFIRMED hits (real metadata reflection or a real OOB callback), never guesses.
+SSRF_PARAMS = {"url", "uri", "link", "src", "source", "dest", "destination", "fetch",
+               "file", "path", "reference", "ref", "site", "domain", "callback", "webhook",
+               "feed", "host", "port", "proxy", "load", "image", "imageurl", "img", "open",
+               "remote", "api", "endpoint", "to", "out", "view", "page", "redirect_uri"}
+# AWS instance-metadata endpoint (no special header needed) -- the classic SSRF escalation.
+METADATA_URL = "http://169.254.169.254/latest/meta-data/"
+METADATA_MARKERS = ("ami-id", "instance-id", "iam/", "instance-type",
+                    "reservation-id", "security-credentials")
+
+
+def _ssrf_candidates(urls):
+    """(url, param) pairs worth testing for SSRF. Pure -> unit-tested."""
+    out = []
+    for u in urls:
+        for pair in urlparse(u).query.split("&"):
+            k = pair.split("=", 1)[0]
+            if k.lower() in SSRF_PARAMS:
+                out.append((u, k))
+    return out
+
+
+def _is_metadata_leak(body):
+    """True only if a response reflects cloud-metadata content (>=2 distinctive markers),
+    so an app page that merely says 'iam/...' once is not a false positive. Pure."""
+    low = (body or "").lower()
+    return sum(m in low for m in METADATA_MARKERS) >= 2
+
+
+def _rand_label(n):
+    return "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=n))
+
+
+def _oob_decrypt(priv, aes_key_b64, data_items):
+    """Decrypt interactsh poll data: RSA-OAEP(SHA256) unwraps the AES-256 key, then each
+    item is base64(16-byte nonce || AES-256-CTR ciphertext) of one interaction JSON.
+    (Mode verified against the live oast.pro server, not assumed -- CFB fails after block 0.)
+    Pure given the key, so the exact crypto is unit-tested offline (no network)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    key = priv.decrypt(base64.b64decode(aes_key_b64),
+                       padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
+                                    algorithm=hashes.SHA256(), label=None))
+    out = []
+    for item in data_items:
+        raw = base64.b64decode(item)
+        iv, ct = raw[:16], raw[16:]
+        dec = Cipher(algorithms.AES(key), modes.CTR(iv)).decryptor()
+        try:
+            out.append(json.loads((dec.update(ct) + dec.finalize()).decode("utf-8", "replace")))
+        except ValueError:
+            pass
+    return out
+
+
+class Interactsh:
+    """Minimal interactsh OOB client: registers an RSA key with a public interactsh server
+    (default oast.fun), hands out unique callback domains, and polls for interactions that
+    the target made when it followed an injected URL -- how blind SSRF is CONFIRMED without
+    running your own public server. Uses curl (no python HTTP dep); crypto via cryptography."""
+
+    def __init__(self, server="oast.fun"):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        self.server = server
+        self.priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pub_pem = self.priv.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.correlation = _rand_label(20)   # server maps the first 20 chars of a hostname back to us
+        self.secret = str(uuid.uuid4())
+        reg = {"public-key": base64.b64encode(pub_pem).decode(),
+               "secret-key": self.secret, "correlation-id": self.correlation}
+        out = run(["curl", "-sS", "-m", "15", "-X", "POST",
+                   "-H", "Content-Type: application/json", "-d", json.dumps(reg),
+                   "https://%s/register" % server], timeout=20)
+        if "registration" not in out.lower() and "success" not in out.lower():
+            raise RuntimeError("interactsh register failed via %s" % server)
+
+    def domain(self):
+        return "%s%s.%s" % (self.correlation, _rand_label(13), self.server)
+
+    def poll(self):
+        """Return the set of callback hostnames that received an interaction (lowercased)."""
+        out = run(["curl", "-sS", "-m", "15",
+                   "https://%s/poll?id=%s&secret=%s" % (self.server, self.correlation, self.secret)],
+                  timeout=20)
+        try:
+            d = json.loads(out)
+        except ValueError:
+            return set()
+        items = d.get("data") or []
+        if not items or not d.get("aes_key"):
+            return set()
+        hosts = set()
+        for i in _oob_decrypt(self.priv, d["aes_key"], items):
+            h = (i.get("full-id") or i.get("unique-id") or "").lower()
+            if h:
+                hosts.add(h)
+        return hosts
+
+
+def scan_ssrf(urls, oob=None):
+    """ACTIVE (gated by --authorized): inject URL-looking params with (1) the cloud-metadata
+    endpoint and CONFIRM if its content is reflected back (in-band, no infra), and (2) a
+    unique OOB canary per param when an interactsh client is given, CONFIRMING blind SSRF on
+    a real callback. Non-destructive (one GET per candidate)."""
+    cands = _ssrf_candidates(urls)[:30]  # shortcut: cap 30 injections; raise for a bigger app
+    hits, seen = [], set()
+    # (1) in-band: cloud-metadata reflection
+    for u, k in cands:
+        time.sleep(_delay_s())
+        _, _, body = http_probe(_set_param(u, k, METADATA_URL))
+        if _is_metadata_leak(body) and (u, k) not in seen:
+            seen.add((u, k))
+            hits.append({"severity": "high", "name": "SSRF (cloud metadata reflected)",
+                         "detail": "param '%s' fetched %s and reflected it: %s"
+                                   % (k, METADATA_URL, u[:180]), "confirmed": True})
+    # (2) OOB: blind SSRF via interactsh callback
+    if oob:
+        token_map = {}
+        for u, k in cands:
+            dom = oob.domain()
+            token_map[dom] = (u, k)
+            time.sleep(_delay_s())
+            http_probe(_set_param(u, k, "http://" + dom + "/"))
+        time.sleep(5)  # shortcut: single poll after a short wait; callbacks are usually immediate
+        got = oob.poll()
+        for dom, (u, k) in token_map.items():
+            label = dom.split(".", 1)[0]
+            if any(h.startswith(label) for h in got) and (u, k) not in seen:
+                seen.add((u, k))
+                hits.append({"severity": "high", "name": "SSRF (blind, OOB callback)",
+                             "detail": "param '%s' made the server call our canary %s: %s"
+                                       % (k, dom, u[:180]), "confirmed": True})
+    return hits
+
+
 # High-confidence secret patterns only (low false-positive): a hit is a real leaked
 # credential, not a guess. shortcut: no entropy scan, add patterns as needed.
 SECRET_RES = [
@@ -468,10 +611,10 @@ def _parse_sqlmap(out):
              "detail": "; ".join(params) or "confirmed injection point", "confirmed": True}]
 
 
-def scan_dast(url):
+def scan_dast(url, oob=None):
     """ACTIVE fuzzing (gated by --authorized): crawl params, then dalfox (reflected XSS)
-    + sqlmap (SQLi). Sends probe payloads; detection only, no data dumping.
-    (nuclei -dast was dropped: it loaded templates but did not fuzz query params here.)"""
+    + sqlmap (SQLi) + open-redirect + SSRF. Sends probe payloads; detection only, no data
+    dumping. (nuclei -dast was dropped: it loaded templates but did not fuzz query params.)"""
     urls = collect_urls(url)[:25]  # shortcut: cap 25 URLs; raise if a bigger app needs deeper fuzz
     if not urls:
         return [], "no parameterized URLs found to fuzz (nothing to DAST)"
@@ -479,7 +622,7 @@ def scan_dast(url):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(urls))
-        findings = scan_open_redirect(urls)
+        findings = scan_open_redirect(urls) + scan_ssrf(urls, oob)
         dfx = run([GOBIN + "/dalfox.exe", "file", path, "--format", "plain",
                    "--no-color", "--no-spinner", "--worker", str(_dalfox_workers())]
                   + _header_args(), timeout=600)
@@ -490,8 +633,8 @@ def scan_dast(url):
                     "--flush-session", "--delay=%s" % _delay_s()] + _sqlmap_auth(), timeout=900)
         if not smap.startswith("__ERR__"):
             findings += _parse_sqlmap(smap)
-        return findings, ("fuzzed %d parameterized URL(s) "
-                          "(dalfox XSS + sqlmap SQLi + open-redirect)" % len(urls))
+        return findings, ("fuzzed %d parameterized URL(s) (dalfox XSS + sqlmap SQLi + "
+                          "open-redirect + SSRF%s)" % (len(urls), " incl. blind/OOB" if oob else ""))
     finally:
         try:
             os.remove(path)
@@ -538,6 +681,7 @@ FIXES = [
     ("sql injection", "Use parameterized queries / prepared statements; never concatenate input into SQL."),
     ("secret in js", "Remove the secret from client-side code and rotate it immediately; keep secrets server-side."),
     ("open redirect", "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host."),
+    ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
 ]
 
 
@@ -751,7 +895,7 @@ def _diff_findings(old, new):
             "unchanged": [f for f in new if _finding_key(f) in o]}
 
 
-def scan(url, deep, dast=False):
+def scan(url, deep, dast=False, oob=None):
     _log("fingerprint")
     fp = fingerprint(url)
     _log("known-class checks (exposed files, headers, cookies, CORS)")
@@ -763,8 +907,9 @@ def scan(url, deep, dast=False):
     findings += nuclei_findings
     dast_note = None
     if dast:
-        _log("DAST fuzzing (dalfox XSS + sqlmap SQLi)")
-        dast_findings, dast_note = scan_dast(url)
+        _log("DAST fuzzing (dalfox XSS + sqlmap SQLi + open-redirect + SSRF%s)"
+             % (" + OOB" if oob else ""))
+        dast_findings, dast_note = scan_dast(url, oob)
         findings += dast_findings
     return (url, fp, findings, nuclei_err, deep, dast_note)
 
@@ -897,6 +1042,31 @@ def self_test():
     assert [f["name"] for f in dd["new"]] == ["C"]
     assert [f["name"] for f in dd["fixed"]] == ["B"]
     assert [f["name"] for f in dd["unchanged"]] == ["A"]
+    # SSRF: only URL-looking params are candidates; metadata leak needs >=2 markers
+    assert _ssrf_candidates(["https://x.com/p?url=a&q=1"]) == [("https://x.com/p?url=a&q=1", "url")]
+    assert _ssrf_candidates(["https://x.com/p?q=1"]) == []
+    assert _is_metadata_leak("ami-id\ninstance-id\niam/\n")
+    assert not _is_metadata_leak("welcome, your iam/ dashboard is ready")  # one stray marker only
+    assert _fix_for("SSRF (blind, OOB callback)") != FIXES_FALLBACK
+    # OOB crypto round-trip: encrypt an interaction exactly like the interactsh server does,
+    # then prove _oob_decrypt recovers it (validates RSA-OAEP-SHA256 + AES-256-CFB offline).
+    try:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import rsa, padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        aes = os.urandom(32)
+        iv = os.urandom(16)
+        enc = Cipher(algorithms.AES(aes), modes.CTR(iv)).encryptor()
+        payload = json.dumps({"protocol": "http", "full-id": "abc123xyz.oast.fun"}).encode()
+        item = base64.b64encode(iv + enc.update(payload) + enc.finalize()).decode()
+        wrapped = base64.b64encode(priv.public_key().encrypt(
+            aes, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),
+                              algorithm=hashes.SHA256(), label=None))).decode()
+        got = _oob_decrypt(priv, wrapped, [item])
+        assert got and got[0]["full-id"] == "abc123xyz.oast.fun", "OOB decrypt round-trip failed"
+    except ImportError:
+        pass  # cryptography optional: OOB just won't be available
     print("self-test OK")
 
 
@@ -941,6 +1111,9 @@ def main():
                     help="exit 1 if a confirmed finding at or above this severity is found (CI gate)")
     ap.add_argument("--diff", metavar="OLD.json",
                     help="compare this scan against a prior JSON report; print findings that are NEW")
+    ap.add_argument("--oob", nargs="?", const="oast.fun", metavar="INTERACTSH_SERVER",
+                    help="confirm BLIND SSRF out-of-band via an interactsh server "
+                         "(default oast.fun; needs --dast and the 'cryptography' package)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -963,7 +1136,17 @@ def main():
     if args.rate > 0:
         RATE["rps"] = args.rate
     sys.stderr.write(_c(_banner(), CYAN))
-    result = scan(args.url, args.deep, args.dast)
+    oob = None
+    if args.oob:
+        if not args.dast:
+            print("note: --oob only runs during --dast fuzzing; ignoring.", file=sys.stderr)
+        else:
+            try:
+                _log("registering OOB collaborator (%s)" % args.oob)
+                oob = Interactsh(args.oob)
+            except Exception as e:  # network down / cryptography missing / server refused
+                print("--oob disabled: %s (%s)" % (e, e.__class__.__name__), file=sys.stderr)
+    result = scan(args.url, args.deep, args.dast, oob)
     low = (args.out or "").lower()
     if low.endswith(".json"):
         report = build_json_report(*result)
