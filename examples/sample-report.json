@@ -1,6 +1,6 @@
 {
   "tool": "BugHunter",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "target": "https://shop.example.com",
   "date": "2026-12-12",
   "fingerprint": "https://shop.example.com [200] [nginx, React, Express] [Acme Shop]",
@@ -10,7 +10,7 @@
   "nuclei_error": null,
   "summary": {
     "high": 5,
-    "medium": 1,
+    "medium": 2,
     "low": 2
   },
   "findings": [
@@ -54,6 +54,13 @@
       "name": "Open redirect",
       "detail": "param 'next' redirects off-site: https://shop.example.com/login?next=https://evil.example/bh",
       "fix": "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host.",
+      "confirmed": true
+    },
+    {
+      "severity": "medium",
+      "name": "GraphQL introspection enabled",
+      "detail": "https://shop.example.com/api/graphql",
+      "fix": "Disable introspection in production (or require auth for it); it hands an attacker your full API schema.",
       "confirmed": true
     },
     {
