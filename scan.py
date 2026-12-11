@@ -737,6 +737,20 @@ def _gate_triggered(findings, threshold):
     return any(f.get("confirmed") and SEV_ORDER.get(f["severity"], 9) <= thr for f in findings)
 
 
+def _finding_key(f):
+    return (f.get("name", ""), str(f.get("detail", "")))
+
+
+def _diff_findings(old, new):
+    """Compare two confirmed-finding lists by (name, detail). Pure -> unit-tested.
+    Lets you re-scan a target and surface only what CHANGED since a prior JSON report."""
+    o = {_finding_key(f) for f in old}
+    n = {_finding_key(f) for f in new}
+    return {"new": [f for f in new if _finding_key(f) not in o],
+            "fixed": [f for f in old if _finding_key(f) not in n],
+            "unchanged": [f for f in new if _finding_key(f) in o]}
+
+
 def scan(url, deep, dast=False):
     _log("fingerprint")
     fp = fingerprint(url)
@@ -874,6 +888,15 @@ def self_test():
     assert not _is_open_redirect("https://x.com/?u=https://evil.example")  # canary only in a param
     assert not _is_open_redirect("/local/path")
     assert _fix_for("Open redirect") != FIXES_FALLBACK
+    # scan diff: NEW vs FIXED vs UNCHANGED by (name, detail)
+    old = [{"name": "A", "detail": "d", "severity": "high"},
+           {"name": "B", "detail": "d", "severity": "low"}]
+    new = [{"name": "A", "detail": "d", "severity": "high"},
+           {"name": "C", "detail": "d", "severity": "medium"}]
+    dd = _diff_findings(old, new)
+    assert [f["name"] for f in dd["new"]] == ["C"]
+    assert [f["name"] for f in dd["fixed"]] == ["B"]
+    assert [f["name"] for f in dd["unchanged"]] == ["A"]
     print("self-test OK")
 
 
@@ -916,6 +939,8 @@ def main():
                     help="end-to-end check against the bundled local vuln app")
     ap.add_argument("--fail-on", choices=["critical", "high", "medium", "low"],
                     help="exit 1 if a confirmed finding at or above this severity is found (CI gate)")
+    ap.add_argument("--diff", metavar="OLD.json",
+                    help="compare this scan against a prior JSON report; print findings that are NEW")
     args = ap.parse_args()
 
     if args.self_test:
@@ -955,6 +980,18 @@ def main():
     else:
         print(report)
     _print_summary(result[2])
+    if args.diff:
+        try:
+            old = json.load(open(args.diff, encoding="utf-8")).get("findings", [])
+        except (OSError, ValueError) as e:
+            print("diff: cannot read %s (%s)" % (args.diff, e.__class__.__name__), file=sys.stderr)
+            old = None
+        if old is not None:
+            d = _diff_findings(old, [f for f in result[2] if f.get("confirmed")])
+            sys.stderr.write(_c("[~] diff vs %s: %d new, %d fixed, %d unchanged\n"
+                                % (args.diff, len(d["new"]), len(d["fixed"]), len(d["unchanged"])), CYAN))
+            for f in d["new"]:
+                sys.stderr.write("    NEW  [%s] %s\n" % (f["severity"].upper(), f["name"]))
     if args.fail_on and _gate_triggered(result[2], args.fail_on):
         print("FAIL: a confirmed finding is at or above '%s' severity." % args.fail_on,
               file=sys.stderr)

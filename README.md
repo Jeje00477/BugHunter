@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/Jeje00477/BugHunter/actions/workflows/ci.yml/badge.svg)](https://github.com/Jeje00477/BugHunter/actions/workflows/ci.yml)
 
+> How it works, end to end: **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+
 **A black-box web vulnerability scanner that turns a URL into an honest report — plus a white-box regression pipeline that mines a project's own security fixes for the bug the patch missed.**
 
 Most scanners optimise for a long findings list. BugHunter optimises for **honesty**: it cleanly separates what it *confirmed* from what still needs a human, attaches a concrete fix to every finding, and never pretends that a clean scan means a secure site. It is built for the realistic goal a small team actually has — *"make sure no known (one-day) bug ships"* — not the impossible one of catching every zero-day.
@@ -30,7 +32,8 @@ Give it a URL; it runs authorized, non-destructive checks and writes a report.
 
 - **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection, and **leaked credentials in first-party JS bundles** (high-confidence patterns: AWS/Google/Slack/Stripe/GitHub keys, private keys).
 - **Readable CLI** — a banner, per-stage progress, and a colour-coded severity summary printed to **stderr** (so `--out`/piped JSON/SARIF on stdout stays clean); honours `NO_COLOR` and plain pipes.
-- **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) on crawled, in-scope parameters.
+- **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) + **open redirect** (canary-confirmed) on crawled, in-scope parameters.
+- **`--diff old.json`** — re-scan a target and surface only the findings that are **new** since a prior JSON report (continuous monitoring).
 - **`--cookie` / `--header` authenticated scanning** — the session is threaded through every tool so pages behind login are tested. **The credential is never logged or written to the report** — only a 12-char session hash appears, and the subprocess layer is scrubbed so a tool error can't echo the command carrying the token.
 - **Safe on production** — `--rate` caps requests/second across every tool and the scanner's own probes; the crawler's output is scope-filtered so the active fuzzers never touch a third-party host.
 - **Output, 4 formats** — chosen by the `--out` extension: a self-contained styled **HTML** report (inline CSS, no external calls, findings HTML-escaped), **Markdown**, **JSON** (for dashboards), or **SARIF 2.1.0** (uploads straight into **GitHub code scanning** — findings show up in the repo's Security tab). For classes a scanner can't confirm, every format carries a **validation gate** (6 yes/no questions, one *no* = drop it) so a "smell" is never written up as a bug.
@@ -62,6 +65,11 @@ A project's freshest security fixes mark the surface nobody has re-reviewed — 
 **Reviewers — zero setup just to verify it runs.** The self-test is pure Python; no external tools or network needed:
 ```bash
 python scan.py --self-test        # offline suite — expect "self-test OK"
+```
+
+Install the `bughunter` command (optional — you can also just run `python scan.py`):
+```bash
+pip install -e .        # then: bughunter <url> --authorized ...
 ```
 
 Real scans, `--dast`, and `--live-test` need the external tools below. Requires **Python 3.10+** and **Go 1.21+**.
@@ -101,6 +109,10 @@ python scan.py https://your-site.com --authorized --dast --rate 20 --out report.
 # Authenticated scan (credentials are never stored in the report)
 python scan.py https://your-site.com --authorized --dast \
   --cookie "session=..." --header "Authorization: Bearer ..."
+
+# Re-scan later and show only what's NEW since a prior JSON report
+python scan.py https://your-site.com --authorized --dast --out today.json
+python scan.py https://your-site.com --authorized --dast --diff today.json
 
 # Regression track (needs `gh auth login`)
 python regression_leads.py discourse/discourse --limit 30 --out leads.md
@@ -176,9 +188,10 @@ This is defensive, white-hat tooling.
 ## Roadmap
 
 - [x] JSON / SARIF output (CI ingestion) + `--fail-on` CI gate
-- [ ] Scan history + diffing (re-scan a target, surface only what changed)
-- [x] Secrets in first-party JS bundles
-- [ ] More classes: SSRF, open redirect
+- [x] Secrets in first-party JS bundles · open redirect
+- [x] Scan history + diffing (`--diff`)
+- [x] `pip install` + `bughunter` command
+- [ ] SSRF (needs an out-of-band collaborator to confirm honestly)
 - [ ] Form-based login automation (today: supply a cookie/bearer)
 
 ---

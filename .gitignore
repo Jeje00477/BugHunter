@@ -5,6 +5,11 @@ __pycache__/
 venv/
 .env
 
+# Packaging build artifacts
+*.egg-info/
+build/
+dist/
+
 # OS
 .DS_Store
 Thumbs.db
