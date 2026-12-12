@@ -1,16 +1,16 @@
 {
   "tool": "BugHunter",
-  "version": "1.4.0",
+  "version": "1.12.0",
   "target": "https://shop.example.com",
   "date": "2026-12-12",
   "fingerprint": "https://shop.example.com [200] [nginx, React, Express] [Acme Shop]",
   "authenticated_session": null,
   "deep": false,
-  "dast_note": "fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF incl. blind/OOB)",
+  "dast_note": "fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF + path-traversal + SSTI + XXE + blind cmdi/OOB)",
   "nuclei_error": null,
   "summary": {
-    "high": 7,
-    "medium": 2,
+    "high": 8,
+    "medium": 3,
     "low": 2
   },
   "findings": [
@@ -19,6 +19,8 @@
       "name": "SSRF (blind, OOB callback)",
       "detail": "param 'url' made the server call our canary c0a1...e9.oast.fun: https://shop.example.com/api/fetch?url=...",
       "fix": "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side.",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
       "confirmed": true
     },
     {
@@ -26,6 +28,8 @@
       "name": "SSRF (cloud metadata reflected)",
       "detail": "param 'image' fetched http://169.254.169.254/latest/meta-data/ and reflected it: https://shop.example.com/thumbnail?image=...",
       "fix": "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side.",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
       "confirmed": true
     },
     {
@@ -33,6 +37,8 @@
       "name": "Reflected XSS (dalfox)",
       "detail": "[POC][V][GET] https://shop.example.com/search?q=%3Cimg+src%3Dx+onerror%3Dalert(1)%3E",
       "fix": "Context-encode all user input on output and add a strict Content-Security-Policy.",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
       "confirmed": true
     },
     {
@@ -40,6 +46,8 @@
       "name": "SQL injection (sqlmap)",
       "detail": "Parameter: id (GET)",
       "fix": "Use parameterized queries / prepared statements; never concatenate input into SQL.",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
       "confirmed": true
     },
     {
@@ -47,6 +55,8 @@
       "name": "Secret in JS bundle (AWS access key id)",
       "detail": "https://shop.example.com/static/app.min.js",
       "fix": "Remove the secret from client-side code and rotate it immediately; keep secrets server-side.",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
       "confirmed": true
     },
     {
@@ -54,6 +64,8 @@
       "name": "Spring actuator /env exposed (leaks config/secrets)",
       "detail": "HTTP 200 at /actuator/env (matched '\"propertySources\"')",
       "fix": "Disable or auth-gate Spring Boot actuator in production (management.endpoints.web.exposure); /env, /heapdump, /env leak config and secrets.",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
       "confirmed": true
     },
     {
@@ -61,6 +73,17 @@
       "name": "IDOR / broken object-level authorization",
       "detail": "a second user reads another user's object at https://shop.example.com/account?id=1001",
       "fix": "Enforce per-object authorization on every request (verify the object belongs to the session user); never rely on IDs being unguessable.",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+      "confirmed": true
+    },
+    {
+      "severity": "high",
+      "name": "XML external entity (XXE) -- file read",
+      "detail": "endpoint parses XML and resolved an external entity: https://shop.example.com/xmlrpc.php",
+      "fix": "Disable DTD processing and external-entity resolution in the XML parser (disallow-doctype-decl / FEATURE_SECURE_PROCESSING, or a hardened parser like defusedxml).",
+      "cvss_indicative_score": 8.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
       "confirmed": true
     },
     {
@@ -68,6 +91,8 @@
       "name": "Open redirect",
       "detail": "param 'next' redirects off-site: https://shop.example.com/login?next=https://evil.example/bh",
       "fix": "Validate redirect targets against an allowlist; never redirect to a user-supplied absolute URL/host.",
+      "cvss_indicative_score": 5.3,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
       "confirmed": true
     },
     {
@@ -75,6 +100,17 @@
       "name": "GraphQL introspection enabled",
       "detail": "https://shop.example.com/api/graphql",
       "fix": "Disable introspection in production (or require auth for it); it hands an attacker your full API schema.",
+      "cvss_indicative_score": 5.3,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "confirmed": true
+    },
+    {
+      "severity": "medium",
+      "name": "Host header injection (reflected in absolute URL)",
+      "detail": "the X-Forwarded-Host header is reflected into a URL in the response -- a password-reset-poisoning / cache-poisoning primitive",
+      "fix": "Build absolute URLs (reset links, redirects, canonical tags) from a server-side allowlist of known hosts; never trust the Host / X-Forwarded-Host request header.",
+      "cvss_indicative_score": 5.3,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
       "confirmed": true
     },
     {
@@ -82,6 +118,8 @@
       "name": "Cookie missing Secure+HttpOnly",
       "detail": "cookie 'session'",
       "fix": "Add the Secure and HttpOnly flags (and SameSite) to session cookies.",
+      "cvss_indicative_score": 3.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
       "confirmed": true
     },
     {
@@ -89,8 +127,48 @@
       "name": "Missing security headers",
       "detail": "CSP (reduces XSS impact); HSTS (forces HTTPS)",
       "fix": "Set the missing headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options) at the server/app.",
+      "cvss_indicative_score": 3.1,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
       "confirmed": true
     }
   ],
-  "disclaimer": "No findings is NOT proof the site is secure."
+  "business_logic_leads": [
+    {
+      "category": "horizontal access (action-level IDOR)",
+      "where": "URL/link parameter",
+      "name": "user_id",
+      "hypothesis": "point the action at another user's id -> act on their object (confirm per-object authz)"
+    },
+    {
+      "category": "coupon / discount abuse",
+      "where": "URL/link parameter",
+      "name": "coupon",
+      "hypothesis": "reuse a one-time code, stack several, or apply to ineligible items (often a race too)"
+    },
+    {
+      "category": "workflow bypass",
+      "where": "URL/link parameter",
+      "name": "step",
+      "hypothesis": "skip to a later step, replay an earlier one, or jump state -> bypass payment/verification"
+    },
+    {
+      "category": "parameter tampering (numeric)",
+      "where": "POST form field (action /checkout)",
+      "name": "amount",
+      "hypothesis": "set it negative / zero / huge / a decimal -> underpayment, free items, or integer overflow"
+    },
+    {
+      "category": "parameter tampering (numeric)",
+      "where": "POST form field (action /checkout)",
+      "name": "qty",
+      "hypothesis": "set it negative / zero / huge / a decimal -> underpayment, free items, or integer overflow"
+    },
+    {
+      "category": "privilege via parameter",
+      "where": "POST form field (action /checkout)",
+      "name": "role",
+      "hypothesis": "raise the value to a higher role/plan -> privilege escalation if the server trusts the input"
+    }
+  ],
+  "disclaimer": "No findings is NOT proof the site is secure. CVSS is indicative (banded by severity) -- score each finding in context before a submission. business_logic_leads are deterministically-mined test hypotheses, NOT confirmed findings -- a human/Claude must execute and judge them."
 }

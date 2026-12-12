@@ -6,7 +6,7 @@
       "tool": {
         "driver": {
           "name": "BugHunter",
-          "version": "1.4.0",
+          "version": "1.12.0",
           "informationUri": "https://github.com/Jeje00477/BugHunter",
           "rules": [
             {
@@ -80,6 +80,16 @@
               }
             },
             {
+              "id": "xml-external-entity-xxe-file-read",
+              "name": "XML external entity (XXE) -- file read",
+              "shortDescription": {
+                "text": "XML external entity (XXE) -- file read"
+              },
+              "properties": {
+                "security-severity": "8.0"
+              }
+            },
+            {
               "id": "open-redirect",
               "name": "Open redirect",
               "shortDescription": {
@@ -94,6 +104,16 @@
               "name": "GraphQL introspection enabled",
               "shortDescription": {
                 "text": "GraphQL introspection enabled"
+              },
+              "properties": {
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "host-header-injection-reflected-in-absolute-url",
+              "name": "Host header injection (reflected in absolute URL)",
+              "shortDescription": {
+                "text": "Host header injection (reflected in absolute URL)"
               },
               "properties": {
                 "security-severity": "5.0"
@@ -194,6 +214,16 @@
           }
         },
         {
+          "ruleId": "xml-external-entity-xxe-file-read",
+          "level": "error",
+          "message": {
+            "text": "XML external entity (XXE) -- file read \u2014 endpoint parses XML and resolved an external entity: https://shop.example.com/xmlrpc.php"
+          },
+          "properties": {
+            "severity": "high"
+          }
+        },
+        {
           "ruleId": "open-redirect",
           "level": "warning",
           "message": {
@@ -208,6 +238,16 @@
           "level": "warning",
           "message": {
             "text": "GraphQL introspection enabled \u2014 https://shop.example.com/api/graphql"
+          },
+          "properties": {
+            "severity": "medium"
+          }
+        },
+        {
+          "ruleId": "host-header-injection-reflected-in-absolute-url",
+          "level": "warning",
+          "message": {
+            "text": "Host header injection (reflected in absolute URL) \u2014 the X-Forwarded-Host header is reflected into a URL in the response -- a password-reset-poisoning / cache-poisoning primitive"
           },
           "properties": {
             "severity": "medium"
