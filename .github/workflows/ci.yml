@@ -2,18 +2,20 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
   self-test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]   # min supported .. latest (matches requires-python)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
-      # Offline self-test only: parsers, report rendering, severity sort,
-      # HTML-escaping, exposed-file logic, scope guard, secret hygiene.
-      # --live-test is intentionally not run in CI (it needs httpx/nuclei/
-      # dalfox/sqlmap); run it locally.
+          python-version: ${{ matrix.python-version }}
+      # cryptography enables the OOB-decrypt round-trip in --self-test; everything else is stdlib.
+      - run: pip install cryptography
       - run: python scan.py --self-test
