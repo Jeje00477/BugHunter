@@ -9,6 +9,7 @@ Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /greet?name=    SSTI (user input rendered as template source, {{expr}} evaluated)
   /  (homepage)   Host header injection: builds a canonical link from the Host header
   /xmlrpc.php (POST) XXE: resolves external SYSTEM entities (reads the referenced file)
+  /forgot-password (POST) builds the reset link from the Host header -> reset poisoning
 Run standalone: python vuln_testapp.py 8899
 """
 import os
@@ -118,6 +119,12 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     out = "parse error"
             self._send(200, "<result>%s</result>" % out)
+        elif u.path == "/forgot-password":
+            # VULN: builds the password-reset link from the Host header -> reset poisoning
+            host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "127.0.0.1")
+            self._send(200, '<html><body>Reset link sent: '
+                            '<a href="https://%s/reset?token=abc123">reset your password</a>'
+                            '</body></html>' % host)
         else:
             self._send(404, "<html><body>not found</body></html>")
 

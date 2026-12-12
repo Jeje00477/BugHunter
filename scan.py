@@ -38,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -498,6 +498,61 @@ def scan_host_header(url):
                                "password-reset-poisoning / cache-poisoning primitive" % hname,
                      "confirmed": True}]
     return []  # shortcut: one proof is enough; the fix is the same for every header
+
+
+# --- auth-flow takeover: password-reset host-header poisoning ---
+# If a forgot-password flow builds the reset link from the Host/X-Forwarded-Host header, an
+# attacker poisons it so the victim's emailed reset link points at the attacker (-> account
+# takeover). Confirmable black-box: the attacker host reflected into a URL in the response, or
+# a real OOB callback from the reset flow. Full takeover (reading the victim's emailed token)
+# still needs the inbox -> stays in the manual packet. We never spam a real inbox: the probe
+# address is a fabricated local part at example.com (IANA-reserved, no deliverable mailbox).
+RESET_PATHS = ("/forgot-password", "/forgot", "/password/reset", "/password/forgot",
+               "/account/recover", "/users/password", "/reset-password",
+               "/api/forgot-password", "/api/password/reset", "/wp-login.php?action=lostpassword")
+RESET_FIELDS = ("email", "username", "login", "user")
+
+
+def _reset_post(target, fields, host):
+    time.sleep(_delay_s())
+    return run(["curl", "-sS", "-m", "12", "-X", "POST", "-A", "BugHunter-scan",
+                "-H", "Content-Type: application/x-www-form-urlencoded",
+                "-H", "Host: %s" % host, "-H", "X-Forwarded-Host: %s" % host,
+                "--data", fields] + _header_args() + [target], timeout=20)
+
+
+def scan_reset_poisoning(base_url, oob=None):
+    """ACTIVE: POST a forgot-password request to common reset endpoints with a poisoned host;
+    CONFIRMED (medium) when the attacker host is reflected into a URL in the response, or when
+    the reset flow makes a real OOB callback (--oob). Non-destructive; the probe email is a
+    throwaway @example.com so no real mailbox is contacted."""
+    base = base_url.rstrip("/")
+    probe = "bh-probe-%s@example.com" % _rand_label(6)
+    fields = "&".join("%s=%s" % (f, quote(probe, safe="")) for f in RESET_FIELDS)
+    hits, seen, token_map = [], set(), {}
+    for path in RESET_PATHS:
+        host = oob.domain() if oob else HOST_CANARY
+        token_map[host] = path
+        resp = _reset_post(base + path, fields, host)
+        if not resp.startswith("__ERR__") and _host_poisoned(resp, host.lower()) and path not in seen:
+            seen.add(path)
+            hits.append({"severity": "medium",
+                         "name": "Password-reset host-header poisoning (reset link from Host header)",
+                         "detail": "the reset response at %s built a link from the attacker-"
+                                   "controlled host -> victim's reset link is hijackable" % path,
+                         "confirmed": True})
+    if oob:  # blind: the reset flow itself called our canary host
+        time.sleep(5)  # shortcut: single poll after a short wait; callbacks are usually immediate
+        got = oob.poll()
+        for host, path in token_map.items():
+            label = host.split(".", 1)[0]
+            if any(h.startswith(label) for h in got) and path not in seen:
+                seen.add(path)
+                hits.append({"severity": "medium",
+                             "name": "Password-reset host-header poisoning (OOB: reset flow called attacker host)",
+                             "detail": "the reset flow at %s fetched our canary host" % path,
+                             "confirmed": True})
+    return hits
 
 
 # params whose value is commonly a redirect target
@@ -1102,7 +1157,7 @@ def scan_dast(url, oob=None):
             f.write("\n".join(urls))
         findings = (scan_open_redirect(urls) + scan_ssrf(urls, oob)
                     + scan_lfi(urls) + scan_cmdi(urls, oob) + scan_ssti(urls)
-                    + scan_xxe(url, urls, oob))
+                    + scan_xxe(url, urls, oob) + scan_reset_poisoning(url, oob))
         dfx = run([GOBIN + "/dalfox.exe", "file", path, "--format", "plain",
                    "--no-color", "--no-spinner", "--worker", str(_dalfox_workers())]
                   + _header_args(), timeout=600)
@@ -1114,7 +1169,7 @@ def scan_dast(url, oob=None):
         if not smap.startswith("__ERR__"):
             findings += _parse_sqlmap(smap)
         return findings, ("fuzzed %d parameterized URL(s) (dalfox XSS + sqlmap SQLi + "
-                          "open-redirect + SSRF + path-traversal + SSTI + XXE%s)"
+                          "open-redirect + SSRF + path-traversal + SSTI + XXE + reset-poisoning%s)"
                           % (len(urls), " + blind cmdi/OOB" if oob else ""))
     finally:
         try:
@@ -1279,6 +1334,7 @@ FIXES = [
     ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
     ("host header", "Build absolute URLs (reset links, redirects, canonical tags) from a server-side allowlist of known hosts; never trust the Host / X-Forwarded-Host request header."),
     ("external entity", "Disable DTD processing and external-entity resolution in the XML parser (disallow-doctype-decl / FEATURE_SECURE_PROCESSING, or a hardened parser like defusedxml)."),
+    ("password-reset host-header", "Build reset / email-verification links from a server-side configured base URL, never the Host/X-Forwarded-Host header; bind the reset token to the account and expire it quickly."),
 ]
 
 
@@ -1775,6 +1831,9 @@ def self_test():
     assert not _host_poisoned('Welcome to bughunter-canary.example dashboard')  # text, not a URL
     assert not _host_poisoned('<html>home</html>')
     assert _fix_for("Host header injection (reflected in absolute URL)") != FIXES_FALLBACK
+    # password-reset poisoning: common reset endpoints probed; reuses the host-reflection check
+    assert "/forgot-password" in RESET_PATHS and "email" in RESET_FIELDS
+    assert _fix_for("Password-reset host-header poisoning (reset link from Host header)") != FIXES_FALLBACK
     # finding de-dup: identical (name, detail) collapses; distinct ones survive
     _dd = _dedup_findings([{"name": "A", "detail": "d", "severity": "high"},
                            {"name": "A", "detail": "d", "severity": "high"},
@@ -1851,7 +1910,9 @@ def live_test():
         assert any("template injection" in n.lower() for n in names), "live-test FAILED: DAST missed SSTI"
         assert any("Host header injection" in n for n in names), "live-test FAILED: missed Host-header injection"
         assert any("XXE" in n for n in names), "live-test FAILED: DAST missed XXE"
-        print("live-test OK (XSS + SQLi + IDOR + LFI + SSTI + Host-header + XXE all caught end-to-end)")
+        assert any("Password-reset" in n for n in names), "live-test FAILED: missed reset poisoning"
+        print("live-test OK (XSS + SQLi + IDOR + LFI + SSTI + Host-header + XXE + reset-poisoning "
+              "all caught end-to-end)")
     finally:
         AUTH["cookie"] = ""
         AUTH_B["cookie"] = ""
