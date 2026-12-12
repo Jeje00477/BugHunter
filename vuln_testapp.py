@@ -7,6 +7,7 @@ Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /download?file= path traversal / LFI (opens a user-supplied path with no sanitization)
   /ping?host=     OS command injection (user input into a shell command)
   /greet?name=    SSTI (user input rendered as template source, {{expr}} evaluated)
+  /  (homepage)   Host header injection: builds a canonical link from the Host header
 Run standalone: python vuln_testapp.py 8899
 """
 import os
@@ -82,7 +83,10 @@ class H(BaseHTTPRequestHandler):
             self._send(200, "<html><body>%s</body></html>"
                        % re.sub(r"\{\{(.+?)\}\}", _ev, "Hello %s!" % name))
         else:
-            self._send(200, '<html><body><a href="/search?q=hi">search</a> '
+            # VULN: builds an absolute canonical URL from the Host header -> host injection
+            host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host", "127.0.0.1")
+            self._send(200, ('<html><head><link rel="canonical" href="https://%s/"></head>'
+                             '<body>' % host) + '<a href="/search?q=hi">search</a> '
                             '<a href="/item?id=1">item</a> '
                             '<a href="/account?id=1001">account</a> '
                             '<a href="/download?file=readme.txt">download</a> '

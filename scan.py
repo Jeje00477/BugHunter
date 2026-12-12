@@ -38,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -466,6 +466,38 @@ def scan_csrf(url):
     return [{"severity": "low", "name": "POST form without anti-CSRF token",
              "detail": "%d POST form(s) on the page carry no anti-CSRF token field" % gaps,
              "confirmed": True}]
+
+
+# --- Host header injection / password-reset poisoning primitive ---
+# a distinctive canary host so a coincidental match is near-impossible.
+HOST_CANARY = "bughunter-canary.example"
+# headers a reverse proxy / framework commonly trusts to build absolute links.
+HOST_INJECT_HEADERS = ("X-Forwarded-Host", "X-Forwarded-Server", "X-Host", "Forwarded")
+
+
+def _host_poisoned(body, canary=HOST_CANARY):
+    """True only if the injected host appears INSIDE a URL in the response (scheme:// or
+    protocol-relative //), i.e. the app builds absolute links from the Host header -- the
+    password-reset / cache-poisoning primitive. Plain-text reflection is NOT a hit. Pure."""
+    return bool(body) and ("//" + canary) in body.lower()
+
+
+def scan_host_header(url):
+    """ACTIVE: inject an attacker host via the Host header and common forwarding headers;
+    CONFIRMED (medium) only if it is reflected into an absolute URL in the response. Full
+    reset-link takeover needs the reset flow (manual) -- this flags the primitive. One GET each."""
+    base = url.rstrip("/")
+    for hname in ("Host",) + HOST_INJECT_HEADERS:
+        time.sleep(_delay_s())
+        body = run(["curl", "-sS", "-m", "12", "-A", "BugHunter-scan",
+                    "-H", "%s: %s" % (hname, HOST_CANARY)] + _header_args() + [base], timeout=20)
+        if not body.startswith("__ERR__") and _host_poisoned(body):
+            return [{"severity": "medium",
+                     "name": "Host header injection (reflected in absolute URL)",
+                     "detail": "the %s header is reflected into a URL in the response -- a "
+                               "password-reset-poisoning / cache-poisoning primitive" % hname,
+                     "confirmed": True}]
+    return []  # shortcut: one proof is enough; the fix is the same for every header
 
 
 # params whose value is commonly a redirect target
@@ -1077,6 +1109,7 @@ FIXES = [
     ("template injection", "Don't render user input as template source; pass it as sandboxed data/variables and keep the engine sandboxed."),
     ("command injection", "Never pass user input to a shell; use parameterized process APIs (no shell=True), allowlist inputs, and reject shell metacharacters."),
     ("ssrf", "Allowlist outbound hosts/schemes; block link-local & private ranges (169.254.0.0/16, 127.0.0.0/8, 10/8, 192.168/16) and the cloud-metadata IP; do not follow user-controlled redirects server-side."),
+    ("host header", "Build absolute URLs (reset links, redirects, canonical tags) from a server-side allowlist of known hosts; never trust the Host / X-Forwarded-Host request header."),
 ]
 
 
@@ -1308,6 +1341,19 @@ def _diff_findings(old, new):
             "unchanged": [f for f in new if _finding_key(f) in o]}
 
 
+def _dedup_findings(findings):
+    """Collapse findings that are identical (name, detail), keeping the first. Pure -> unit-tested.
+    Different scanners can report the same issue (e.g. our header check and a nuclei template),
+    and a report must not list the same thing twice."""
+    seen, out = set(), []
+    for f in findings:
+        k = _finding_key(f)
+        if k not in seen:
+            seen.add(k)
+            out.append(f)
+    return out
+
+
 def scan(url, deep, dast=False, oob=None):
     _log("fingerprint")
     fp = fingerprint(url)
@@ -1321,6 +1367,8 @@ def scan(url, deep, dast=False, oob=None):
     findings += scan_graphql(url)
     _log("CSRF (forms without anti-CSRF token)")
     findings += scan_csrf(url)
+    _log("Host header injection (reflected absolute URL)")
+    findings += scan_host_header(url)
     if AUTH["cookie"] or AUTH["header"]:
         _log("JWT analysis (supplied session token)")
         findings += scan_jwt()
@@ -1338,7 +1386,7 @@ def scan(url, deep, dast=False, oob=None):
              % (" + OOB" if oob else ""))
         dast_findings, dast_note = scan_dast(url, oob)
         findings += dast_findings
-    return (url, fp, findings, nuclei_err, deep, dast_note)
+    return (url, fp, _dedup_findings(findings), nuclei_err, deep, dast_note)
 
 
 def self_test():
@@ -1537,6 +1585,17 @@ def self_test():
     assert _csrf_gaps('<form method="post"><input type="hidden" name="csrf_token"></form>') == 0
     assert _csrf_gaps('<form method="get"><input name="q"></form>') == 0
     assert _fix_for("POST form without anti-CSRF token") != FIXES_FALLBACK
+    # Host header injection: reflected inside a URL -> hit; plain-text reflection / absent -> none
+    assert _host_poisoned('<link rel="canonical" href="https://bughunter-canary.example/">')
+    assert _host_poisoned('reset: //bughunter-canary.example/t?x=1')
+    assert not _host_poisoned('Welcome to bughunter-canary.example dashboard')  # text, not a URL
+    assert not _host_poisoned('<html>home</html>')
+    assert _fix_for("Host header injection (reflected in absolute URL)") != FIXES_FALLBACK
+    # finding de-dup: identical (name, detail) collapses; distinct ones survive
+    _dd = _dedup_findings([{"name": "A", "detail": "d", "severity": "high"},
+                           {"name": "A", "detail": "d", "severity": "high"},
+                           {"name": "B", "detail": "d", "severity": "low"}])
+    assert [f["name"] for f in _dd] == ["A", "B"]
     # CVSS banding: higher severity -> higher indicative score, vector string present
     assert _cvss("critical")[0] > _cvss("high")[0] > _cvss("medium")[0] > _cvss("low")[0]
     assert _cvss("high")[1].startswith("CVSS:3.1/")
@@ -1584,7 +1643,8 @@ def live_test():
         assert any("IDOR" in n for n in names), "live-test FAILED: 2-account replay missed IDOR"
         assert any("Path traversal" in n for n in names), "live-test FAILED: DAST missed LFI"
         assert any("template injection" in n.lower() for n in names), "live-test FAILED: DAST missed SSTI"
-        print("live-test OK (XSS + SQLi + IDOR + LFI + SSTI all caught end-to-end)")
+        assert any("Host header injection" in n for n in names), "live-test FAILED: missed Host-header injection"
+        print("live-test OK (XSS + SQLi + IDOR + LFI + SSTI + Host-header all caught end-to-end)")
     finally:
         AUTH["cookie"] = ""
         AUTH_B["cookie"] = ""

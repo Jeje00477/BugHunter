@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bughunter"
-version = "1.9.0"
+version = "1.10.0"
 description = "Black-box web vulnerability scanner that turns a URL into an honest report (HTML/MD/JSON/SARIF), plus a white-box regression-hunting pipeline."
 readme = "README.md"
 requires-python = ">=3.10"
