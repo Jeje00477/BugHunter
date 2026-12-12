@@ -38,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -1265,6 +1265,34 @@ FORM_METHOD_RE = re.compile(r"""\bmethod=["']?(\w+)""", re.I)
 FORM_FIELD_RE = re.compile(r"""<(?:input|select|textarea)\b[^>]*\bname=["']?([^"'>\s]+)""", re.I)
 HREF_RE = re.compile(r"""\b(?:href|action|src)=["']?([^"'>\s]+)""", re.I)
 
+# per-category impact weight (base priority) + the ready-to-run test recipe. The recipe's tamper
+# values are for the HUMAN to send -- the tool never fires a mutating business-logic request
+# itself (that would be destructive: a negative amount could place an order, role=admin could
+# escalate). The tool only runs SAFE read-only recon (benign values) to rank the leads.
+BIZ_WEIGHT = {"privilege via parameter": 3, "horizontal access (action-level IDOR)": 3,
+              "account / identity takeover": 3, "workflow bypass": 2,
+              "parameter tampering (numeric)": 2, "coupon / discount abuse": 2}
+BIZ_RECIPE = {
+    "parameter tampering (numeric)": (["-1", "0", "999999", "1.00000001"],
+        "resend the request with {name} set to each value and watch the price/total/quantity accepted"),
+    "coupon / discount abuse": (["<reuse a used code>", "<two codes at once>", "<code on ineligible cart>"],
+        "apply {name} again after it is consumed, stack two codes, or apply it where it shouldn't qualify"),
+    "privilege via parameter": (["admin", "superuser", "true", "1"],
+        "resend with {name} set to each value and check whether a higher role/flag is granted"),
+    "workflow bypass": (["<final-step id>", "<confirmation state>"],
+        "request the later step directly with {name}, skipping payment/verification"),
+    "horizontal access (action-level IDOR)": (["<another user's id>"],
+        "resend with {name} pointing at another user's id and check you can read or act on it"),
+    "account / identity takeover": (["<victim email/phone>"],
+        "drive the change/reset flow with {name} set to the victim and watch for poisoning or token reuse"),
+}
+
+
+def _biz_recipe(category, name):
+    """The concrete (human-run) test for a lead: tamper values + how to run it. Pure."""
+    vals, how = BIZ_RECIPE.get(category, (["<tamper value>"], "resend with a tampered {name}"))
+    return {"values": vals, "how": how.replace("{name}", "`%s`" % name)}
+
 
 def _form_fields(html):
     """[(method, action, [field names])] for each <form>. Pure -> unit-tested."""
@@ -1277,61 +1305,93 @@ def _form_fields(html):
     return out
 
 
-def _page_param_names(base_url, html):
-    """Query-param names referenced by the page's links/forms/resources. Pure."""
-    names = []
+def _page_params(base_url, html):
+    """[(param name, full URL it appears on)] for the page's links/resources. Pure."""
+    out, seen = [], set()
     for m in HREF_RE.finditer(html or ""):
-        for pair in urlparse(urljoin(base_url, m.group(1))).query.split("&"):
+        u = urljoin(base_url, m.group(1))
+        for pair in urlparse(u).query.split("&"):
             k = pair.split("=", 1)[0]
-            if k:
-                names.append(k)
-    return names
+            if k and (k, u) not in seen:
+                seen.add((k, u))
+                out.append((k, u))
+    return out
 
 
-def _biz_candidates(param_names, html):
-    """Classify state-changing param/field names into business-logic test hypotheses.
-    Returns [(category, where, name, hypothesis)] deduped by (category, name). Pure."""
-    sources = [(k, "URL/link parameter") for k in param_names]
+def _biz_candidates(param_pairs, html):
+    """Classify the state-changing surface into enriched lead dicts (no network). `param_pairs`
+    is [(name, url_or_None)]. Deduped by (category, name). Pure -> unit-tested."""
+    sources = [(n, u, "URL parameter on %s" % u if u else "URL parameter") for n, u in param_pairs]
     for method, action, fields in _form_fields(html):
         for k in fields:
-            sources.append((k, "%s form field (action %s)" % (method.upper(), action or "self")))
+            sources.append((k, None, "%s form field (action %s)" % (method.upper(), action or "self")))
     out, seen = [], set()
-    for name, where in sources:
+    for name, url, where in sources:
         for rx, cat, hyp in BIZ_SIGNALS:
             if rx.search(name):
                 if (cat, name) not in seen:
                     seen.add((cat, name))
-                    out.append((cat, where, name, hyp))
-                break  # first signal wins; one hypothesis per name
+                    out.append({"category": cat, "name": name, "where": where, "hypothesis": hyp,
+                                "url": url, "recipe": _biz_recipe(cat, name),
+                                "evidence": None, "priority": BIZ_WEIGHT.get(cat, 1)})
+                break  # first signal wins; one lead per name
     return out[:40]  # shortcut: cap 40 leads; raise for a very large surface
 
 
+def _biz_recon(url, name):
+    """SAFE read-only recon on a URL param: does the server use the value / reflect it? Sends only
+    BENIGN values (never a tamper payload), so it is non-destructive. GET-only."""
+    token = "bhz" + _rand_label(6)
+    c0, _, b0 = http_probe(_set_param(url, name, "1"))
+    c1, _, b1 = http_probe(_set_param(url, name, token))
+    return {"method": "GET", "reflected": token in (b1 or ""),
+            "server_uses_value": (len(b0) != len(b1)) or (c0 != c1), "baseline_status": c1}
+
+
+def _recon_bump(ev):
+    """Priority boost from safe recon: a value the server actually uses / reflects is worth testing
+    first; a GET lead is CSRF-easy. Pure -> unit-tested."""
+    if not ev:
+        return 0
+    return (2 if ev.get("server_uses_value") else 0) + (2 if ev.get("reflected") else 0) + 1
+
+
 def scan_business_logic(url):
-    """Mine the homepage's links + forms for business-logic test candidates (one GET, no
-    fuzzing). Returns leads, NOT findings -- confirmation is the human/Claude's job."""
+    """Mine the homepage's links + forms for business-logic leads, then run SAFE read-only recon
+    on the URL-param leads to rank them. Returns enriched leads sorted highest-priority first.
+    LEADS, never findings -- the mutating test + final judgment is the human/Claude's job."""
     _, _, body = http_probe(url)
-    return _biz_candidates(_page_param_names(url, body), body)
+    cands = _biz_candidates(_page_params(url, body), body)
+    for c in cands:
+        if c["url"]:
+            c["evidence"] = _biz_recon(c["url"], c["name"])
+            c["priority"] += _recon_bump(c["evidence"])
+    cands.sort(key=lambda c: -c["priority"])
+    return cands
 
 
 def business_logic_packet(candidates):
-    """Render the Tier-2 test plan: deterministically-mined leads, each a concrete hypothesis
-    to EXECUTE and judge against the validation gate -- never an auto-confirmed finding."""
+    """Render the Tier-2 execution plan: each lead carries a ready-to-run test (human-run), safe
+    recon evidence, and a priority. Ordered highest-priority first. Never an auto-confirmed finding."""
     if not candidates:
         return ("## Tier-2 business-logic test plan\n_No state-changing parameter or form field "
                 "on the crawled surface matched a business-logic signal. Business logic still "
                 "needs a human -- map the app's money / role / workflow paths by hand._\n")
     lines = ["## Tier-2 business-logic test plan",
-             "_Deterministically mined from the app's links and forms. These are LEADS to "
-             "EXECUTE and judge against the validation gate above -- **not** confirmed findings. "
-             "The tool cannot prove a business-logic bug; it points you at the highest-signal "
-             "places to test._\n"]
-    by_cat = {}
-    for cat, where, name, hyp in candidates:
-        by_cat.setdefault(cat, []).append((name, where, hyp))
-    for cat, items in by_cat.items():
-        lines.append("**%s**" % cat)
-        for name, where, hyp in items:
-            lines.append("- `%s` (%s) -> %s" % (name, where, hyp))
+             "_Deterministically mined and ranked by safe read-only recon. Each item is a LEAD to "
+             "EXECUTE and judge against the validation gate above -- **not** a confirmed finding. "
+             "The tool prepares and prioritises the tests; it never fires a mutating request "
+             "itself (that would be destructive). Execute each, then apply the gate._\n"]
+    for c in candidates:
+        lines.append("### [P%d] %s -- `%s`" % (c["priority"], c["category"], c["name"]))
+        lines.append("- Where: %s" % c["where"])
+        lines.append("- Hypothesis: %s" % c["hypothesis"])
+        lines.append("- Test: %s" % c["recipe"]["how"])
+        lines.append("  - values to try: %s" % ", ".join("`%s`" % v for v in c["recipe"]["values"]))
+        ev = c.get("evidence")
+        if ev:
+            lines.append("  - recon (safe): server uses the value=%s, reflected=%s, method=%s"
+                         % (ev["server_uses_value"], ev["reflected"], ev["method"]))
         lines.append("")
     return "\n".join(lines)
 
@@ -1573,8 +1633,10 @@ def build_json_report(url, fp, findings, nuclei_err, deep, dast_note=None, biz=N
                       "cvss_indicative_score": _cvss(f["severity"])[0],
                       "cvss_indicative_vector": _cvss(f["severity"])[1],
                       "confirmed": bool(f.get("confirmed"))} for f in confirmed],
-        "business_logic_leads": [{"category": c, "where": w, "name": n, "hypothesis": h}
-                                 for c, w, n, h in (biz or [])],
+        "business_logic_leads": [{"category": c["category"], "name": c["name"], "where": c["where"],
+                                  "hypothesis": c["hypothesis"], "priority": c["priority"],
+                                  "test_values": c["recipe"]["values"], "test_how": c["recipe"]["how"],
+                                  "recon": c.get("evidence")} for c in (biz or [])],
         "disclaimer": "No findings is NOT proof the site is secure. CVSS is indicative "
                       "(banded by severity) -- score each finding in context before a submission. "
                       "business_logic_leads are deterministically-mined test hypotheses, NOT "
@@ -1910,22 +1972,31 @@ def self_test():
     # Tier-2 business-logic lead mining: forms parsed, signal names classified, non-signal dropped
     assert _form_fields('<form method="POST" action="/buy"><input name="price">'
                         '<select name="qty"></select></form>') == [("post", "/buy", ["price", "qty"])]
-    assert _page_param_names("http://x/", '<a href="/go?coupon=X&q=1">') == ["coupon", "q"]
-    _bc = _biz_candidates(["coupon", "user_id", "q"],
+    assert _page_params("http://x/", '<a href="/go?coupon=X&q=1">') == \
+        [("coupon", "http://x/go?coupon=X&q=1"), ("q", "http://x/go?coupon=X&q=1")]
+    _bc = _biz_candidates([("coupon", None), ("user_id", None), ("q", None)],
                           '<form method="post" action="/x"><input name="role"></form>')
-    _cats = {c[0] for c in _bc}
+    _cats = {c["category"] for c in _bc}
     assert "coupon / discount abuse" in _cats and "privilege via parameter" in _cats
     assert "horizontal access (action-level IDOR)" in _cats
-    assert all(len(c) == 4 for c in _bc)
-    assert not any(c[2] == "q" for c in _bc)  # 'q' matches no business-logic signal -> no lead
+    assert not any(c["name"] == "q" for c in _bc)  # 'q' matches no business-logic signal -> no lead
+    assert all(c["recipe"]["values"] and c["priority"] >= 1 for c in _bc)
+    # recipe + recon-priority helpers are pure
+    _r = _biz_recipe("parameter tampering (numeric)", "amount")
+    assert _r["values"] and "amount" in _r["how"]
+    assert _recon_bump({"server_uses_value": True, "reflected": True}) == 5  # 2 + 2 + 1(GET)
+    assert _recon_bump({"server_uses_value": False, "reflected": False}) == 1
+    assert _recon_bump(None) == 0
     _pkt = business_logic_packet(_bc)
-    assert "Tier-2 business-logic test plan" in _pkt and "not** confirmed findings" in _pkt
+    assert "Tier-2 business-logic test plan" in _pkt and "not** a confirmed finding" in _pkt
+    assert "[P" in _pkt and "values to try" in _pkt
     assert "No state-changing" in business_logic_packet([])
     # leads thread into the MD + JSON reports (and are NOT counted as findings)
     _rep = build_report("http://x", "fp", [], None, False, None, _bc)
     assert "Tier-2 business-logic test plan" in _rep and "Confirmed findings (0)" in _rep
     _jb = json.loads(build_json_report("http://x", "fp", [], None, False, None, _bc))
     assert _jb["business_logic_leads"] and _jb["business_logic_leads"][0]["category"]
+    assert _jb["business_logic_leads"][0]["test_values"] and "priority" in _jb["business_logic_leads"][0]
     assert _jb["summary"] == {}  # leads never inflate the confirmed-finding counts
     # CVSS banding: higher severity -> higher indicative score, vector string present
     assert _cvss("critical")[0] > _cvss("high")[0] > _cvss("medium")[0] > _cvss("low")[0]
@@ -1969,8 +2040,10 @@ def live_test():
         time.sleep(2)
         _, _, findings, _, _, _, biz = scan("http://127.0.0.1:%d" % port, deep=False, dast=True)
         names = [f["name"] for f in findings]
-        assert any(c[0] == "horizontal access (action-level IDOR)" for c in biz), \
+        assert any(c["category"] == "horizontal access (action-level IDOR)" for c in biz), \
             "live-test FAILED: business-logic miner missed the account/id surface"
+        assert all(c["recipe"]["values"] and c["priority"] >= 1 for c in biz), \
+            "live-test FAILED: business-logic leads missing recipe/priority"
         assert any("Reflected XSS" in n for n in names), "live-test FAILED: DAST missed XSS"
         assert any("SQL injection" in n for n in names), "live-test FAILED: DAST missed SQLi"
         assert any("IDOR" in n for n in names), "live-test FAILED: 2-account replay missed IDOR"
