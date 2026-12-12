@@ -10,6 +10,7 @@ Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /  (homepage)   Host header injection: builds a canonical link from the Host header
   /xmlrpc.php (POST) XXE: resolves external SYSTEM entities (reads the referenced file)
   /forgot-password (POST) builds the reset link from the Host header -> reset poisoning
+  /settings      email-change form with no CSRF token and no password re-auth (takeover)
 Run standalone: python vuln_testapp.py 8899
 """
 import os
@@ -61,6 +62,15 @@ class H(BaseHTTPRequestHandler):
             self._send(200, "<html><body>Account %s — holder: Jane Doe, "
                             "balance: $42,105.00, card ending 1234, "
                             "SSN ***-**-6789</body></html>" % aid)
+        elif u.path == "/settings":
+            if "user=" not in self.headers.get("Cookie", ""):
+                self._send(403, "<html><body>login required</body></html>")
+                return
+            # VULN: email-change form has no anti-CSRF token and no password re-auth -> takeover
+            self._send(200, '<html><body><h1>Account settings</h1>'
+                            '<form method="post" action="/account/email">'
+                            '<input name="email" type="email"><button>Save</button>'
+                            '</form></body></html>')
         elif u.path == "/download":
             fn = (q.get("file") or [""])[0]
             # VULN: opens a user-supplied path, no sanitization -> path traversal / LFI

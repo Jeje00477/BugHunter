@@ -38,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -553,6 +553,62 @@ def scan_reset_poisoning(base_url, oob=None):
                              "detail": "the reset flow at %s fetched our canary host" % path,
                              "confirmed": True})
     return hits
+
+
+# --- auth-flow takeover: email-change CSRF / missing password re-auth ---
+# Changing an account's email is the quiet path to account takeover. If the change-email form
+# has no anti-CSRF token AND no current-password field, a CSRF (or a hijacked session) flips the
+# email with no re-auth. We confirm this NON-DESTRUCTIVELY by reading the form on authenticated
+# settings pages -- we never submit a change (that would alter the user's own account).
+EMAIL_FIELD_RE = re.compile(r"""name=["']?[^"'>\s]*e-?mail""", re.I)
+PW_FIELD_RE = re.compile(r"""type=["']?password|name=["']?[^"'>\s]*(?:password|passwd|pwd|current)""", re.I)
+ACCOUNT_PATHS = ("/account", "/settings", "/profile", "/account/settings", "/settings/account",
+                 "/account/email", "/settings/email", "/user/profile", "/me")
+
+
+def _email_change_weakness(html):
+    """Worst auth gap on any state-changing (POST/PUT) form that has an email field:
+    'no-csrf-no-pw' (CSRF alone can take the account) > 'no-pw' (no re-auth) > None. Pure."""
+    worst = None
+    for m in FORM_RE.finditer(html or ""):
+        form = m.group(0)
+        if not re.search(r"""method=["']?(post|put)""", form, re.I) or not EMAIL_FIELD_RE.search(form):
+            continue
+        has_csrf, has_pw = bool(CSRF_TOKEN_RE.search(form)), bool(PW_FIELD_RE.search(form))
+        if not has_csrf and not has_pw:
+            return "no-csrf-no-pw"
+        if not has_pw:
+            worst = worst or "no-pw"
+    return worst
+
+
+def scan_email_change(url):
+    """Read the email-change form on authenticated settings pages and flag a missing CSRF token
+    / password re-auth (CSRF-to-takeover). Needs an authenticated session. Non-destructive: only
+    GETs the pages, never submits. A lead -- the backend may re-auth elsewhere."""
+    if not (AUTH["cookie"] or AUTH["header"]):
+        return []  # change-email forms live behind login; nothing to read without a session
+    base = url.rstrip("/")
+    found_low = False
+    for path in ("",) + ACCOUNT_PATHS:
+        _, _, body = http_probe(base, path)
+        w = _email_change_weakness(body)
+        if w == "no-csrf-no-pw":
+            return [{"severity": "medium",
+                     "name": "Email-change form without CSRF token or password re-auth",
+                     "detail": "a state-changing email form at %s has neither an anti-CSRF token "
+                               "nor a password field -> CSRF / hijacked session can take over the "
+                               "account (verify the backend doesn't re-auth elsewhere)" % (path or "/"),
+                     "confirmed": True}]
+        if w == "no-pw":
+            found_low = True
+    if found_low:
+        return [{"severity": "low",
+                 "name": "Email-change without password re-authentication",
+                 "detail": "the email-change form carries a CSRF token but no password field; a "
+                           "hijacked session can change the email without re-auth",
+                 "confirmed": True}]
+    return []
 
 
 # params whose value is commonly a redirect target
@@ -1335,6 +1391,7 @@ FIXES = [
     ("host header", "Build absolute URLs (reset links, redirects, canonical tags) from a server-side allowlist of known hosts; never trust the Host / X-Forwarded-Host request header."),
     ("external entity", "Disable DTD processing and external-entity resolution in the XML parser (disallow-doctype-decl / FEATURE_SECURE_PROCESSING, or a hardened parser like defusedxml)."),
     ("password-reset host-header", "Build reset / email-verification links from a server-side configured base URL, never the Host/X-Forwarded-Host header; bind the reset token to the account and expire it quickly."),
+    ("email-change", "Require the current password (re-authentication) and an anti-CSRF token to change an account email, and confirm the new address via a link sent to the OLD email before switching."),
 ]
 
 
@@ -1607,6 +1664,8 @@ def scan(url, deep, dast=False, oob=None):
     if AUTH["cookie"] or AUTH["header"]:
         _log("JWT analysis (supplied session token)")
         findings += scan_jwt()
+        _log("email-change auth-gap (CSRF / password re-auth)")
+        findings += scan_email_change(url)
     if AUTH_B["cookie"] or AUTH_B["header"]:
         _log("access-control / IDOR (2-account replay)")
         ac_findings, ac_note = scan_access_control(url)
@@ -1834,6 +1893,15 @@ def self_test():
     # password-reset poisoning: common reset endpoints probed; reuses the host-reflection check
     assert "/forgot-password" in RESET_PATHS and "email" in RESET_FIELDS
     assert _fix_for("Password-reset host-header poisoning (reset link from Host header)") != FIXES_FALLBACK
+    # email-change auth gap: no csrf + no pw -> takeover; csrf-only -> no-pw lead; protected -> none
+    assert _email_change_weakness('<form method="post" action="/email"><input name="email"></form>') == "no-csrf-no-pw"
+    assert _email_change_weakness('<form method="post"><input name="new_email">'
+                                  '<input name="csrf_token"></form>') == "no-pw"
+    assert _email_change_weakness('<form method="post"><input name="email">'
+                                  '<input type="password" name="pw"><input name="csrf_token"></form>') is None
+    assert _email_change_weakness('<form method="get"><input name="email"></form>') is None  # not state-changing
+    assert _email_change_weakness('<form method="post"><input name="q"></form>') is None      # no email field
+    assert _fix_for("Email-change form without CSRF token or password re-auth") != FIXES_FALLBACK
     # finding de-dup: identical (name, detail) collapses; distinct ones survive
     _dd = _dedup_findings([{"name": "A", "detail": "d", "severity": "high"},
                            {"name": "A", "detail": "d", "severity": "high"},
@@ -1911,8 +1979,9 @@ def live_test():
         assert any("Host header injection" in n for n in names), "live-test FAILED: missed Host-header injection"
         assert any("XXE" in n for n in names), "live-test FAILED: DAST missed XXE"
         assert any("Password-reset" in n for n in names), "live-test FAILED: missed reset poisoning"
+        assert any("Email-change" in n for n in names), "live-test FAILED: missed email-change auth gap"
         print("live-test OK (XSS + SQLi + IDOR + LFI + SSTI + Host-header + XXE + reset-poisoning "
-              "all caught end-to-end)")
+              "+ email-change all caught end-to-end)")
     finally:
         AUTH["cookie"] = ""
         AUTH_B["cookie"] = ""
