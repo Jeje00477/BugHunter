@@ -38,7 +38,7 @@ import uuid
 from datetime import date
 from urllib.parse import quote, urljoin, urlparse
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 GOBIN = "C:/Users/jeje/go/bin"
 SQLMAP = shutil.which("sqlmap") or "sqlmap.exe"
@@ -1057,6 +1057,108 @@ def scan_dast(url, oob=None):
             pass
 
 
+# --- Tier-2: business-logic lead mining (honest semi-automation) ---
+# The scanner CANNOT confirm a business-logic bug -- that needs reasoning, live execution and
+# judgment. What it CAN do deterministically: classify the state-changing surface (query/link
+# params + form fields) and turn each name that matches a business-logic signal into a concrete,
+# testable HYPOTHESIS for a human/Claude to execute against the validation gate. Leads, never
+# findings: nothing here is ever marked confirmed or counted in the severity summary.
+BIZ_SIGNALS = [
+    (re.compile(r"price|amount|total|cost|fee|balance|credit|points?|qty|quantity|count|num|sum", re.I),
+     "parameter tampering (numeric)",
+     "set it negative / zero / huge / a decimal -> underpayment, free items, or integer overflow"),
+    (re.compile(r"coupon|promo|voucher|discount|gift|referral|reward", re.I),
+     "coupon / discount abuse",
+     "reuse a one-time code, stack several, or apply to ineligible items (often a race too)"),
+    (re.compile(r"role|admin|is_?admin|priv|permission|level|access|scope|plan|tier|group", re.I),
+     "privilege via parameter",
+     "raise the value to a higher role/plan -> privilege escalation if the server trusts the input"),
+    (re.compile(r"step|stage|state|status|phase|next|flow|wizard|checkout|confirm", re.I),
+     "workflow bypass",
+     "skip to a later step, replay an earlier one, or jump state -> bypass payment/verification"),
+    (re.compile(r"user|account|owner|customer|uid|user_?id|member|profile", re.I),
+     "horizontal access (action-level IDOR)",
+     "point the action at another user's id -> act on their object (confirm per-object authz)"),
+    (re.compile(r"email|phone|username|login|recover", re.I),
+     "account / identity takeover",
+     "change-email / password-reset flows: does changing this re-point the account or reuse a token?"),
+]
+FORM_ACTION_RE = re.compile(r"""\baction=["']?([^"'>\s]*)""", re.I)
+FORM_METHOD_RE = re.compile(r"""\bmethod=["']?(\w+)""", re.I)
+FORM_FIELD_RE = re.compile(r"""<(?:input|select|textarea)\b[^>]*\bname=["']?([^"'>\s]+)""", re.I)
+HREF_RE = re.compile(r"""\b(?:href|action|src)=["']?([^"'>\s]+)""", re.I)
+
+
+def _form_fields(html):
+    """[(method, action, [field names])] for each <form>. Pure -> unit-tested."""
+    out = []
+    for m in FORM_RE.finditer(html or ""):
+        form = m.group(0)
+        mm, am = FORM_METHOD_RE.search(form), FORM_ACTION_RE.search(form)
+        out.append(((mm.group(1).lower() if mm else "get"),
+                    (am.group(1) if am else ""), FORM_FIELD_RE.findall(form)))
+    return out
+
+
+def _page_param_names(base_url, html):
+    """Query-param names referenced by the page's links/forms/resources. Pure."""
+    names = []
+    for m in HREF_RE.finditer(html or ""):
+        for pair in urlparse(urljoin(base_url, m.group(1))).query.split("&"):
+            k = pair.split("=", 1)[0]
+            if k:
+                names.append(k)
+    return names
+
+
+def _biz_candidates(param_names, html):
+    """Classify state-changing param/field names into business-logic test hypotheses.
+    Returns [(category, where, name, hypothesis)] deduped by (category, name). Pure."""
+    sources = [(k, "URL/link parameter") for k in param_names]
+    for method, action, fields in _form_fields(html):
+        for k in fields:
+            sources.append((k, "%s form field (action %s)" % (method.upper(), action or "self")))
+    out, seen = [], set()
+    for name, where in sources:
+        for rx, cat, hyp in BIZ_SIGNALS:
+            if rx.search(name):
+                if (cat, name) not in seen:
+                    seen.add((cat, name))
+                    out.append((cat, where, name, hyp))
+                break  # first signal wins; one hypothesis per name
+    return out[:40]  # shortcut: cap 40 leads; raise for a very large surface
+
+
+def scan_business_logic(url):
+    """Mine the homepage's links + forms for business-logic test candidates (one GET, no
+    fuzzing). Returns leads, NOT findings -- confirmation is the human/Claude's job."""
+    _, _, body = http_probe(url)
+    return _biz_candidates(_page_param_names(url, body), body)
+
+
+def business_logic_packet(candidates):
+    """Render the Tier-2 test plan: deterministically-mined leads, each a concrete hypothesis
+    to EXECUTE and judge against the validation gate -- never an auto-confirmed finding."""
+    if not candidates:
+        return ("## Tier-2 business-logic test plan\n_No state-changing parameter or form field "
+                "on the crawled surface matched a business-logic signal. Business logic still "
+                "needs a human -- map the app's money / role / workflow paths by hand._\n")
+    lines = ["## Tier-2 business-logic test plan",
+             "_Deterministically mined from the app's links and forms. These are LEADS to "
+             "EXECUTE and judge against the validation gate above -- **not** confirmed findings. "
+             "The tool cannot prove a business-logic bug; it points you at the highest-signal "
+             "places to test._\n"]
+    by_cat = {}
+    for cat, where, name, hyp in candidates:
+        by_cat.setdefault(cat, []).append((name, where, hyp))
+    for cat, items in by_cat.items():
+        lines.append("**%s**" % cat)
+        for name, where, hyp in items:
+            lines.append("- `%s` (%s) -> %s" % (name, where, hyp))
+        lines.append("")
+    return "\n".join(lines)
+
+
 def claude_packet(url, fp):
     """The complex/logic hunt the scanner CANNOT do -- handed to a human/Claude, with a
     validation gate so a 'smell' is never written up as a bug (prove-it-or-drop-it)."""
@@ -1124,7 +1226,7 @@ def _fix_for(name):
     return FIXES_FALLBACK
 
 
-def build_report(url, fp, findings, nuclei_err, deep, dast_note=None):
+def build_report(url, fp, findings, nuclei_err, deep, dast_note=None, biz=None):
     findings = sorted(findings, key=lambda f: SEV_ORDER.get(f["severity"], 9))
     confirmed = [f for f in findings if f.get("confirmed")]
     out = [
@@ -1154,6 +1256,7 @@ def build_report(url, fp, findings, nuclei_err, deep, dast_note=None):
     if dast_note:
         out.append("\n_DAST fuzzing: %s._" % dast_note)
     out.append("\n" + claude_packet(url, fp))
+    out.append("\n" + business_logic_packet(biz))
     return "\n".join(out)
 
 
@@ -1211,7 +1314,7 @@ footer{padding:16px 28px;color:#6b7280;font-size:12px}
 </div></body></html>"""
 
 
-def build_html_report(url, fp, findings, nuclei_err, deep, dast_note=None):
+def build_html_report(url, fp, findings, nuclei_err, deep, dast_note=None, biz=None):
     findings = sorted(findings, key=lambda f: SEV_ORDER.get(f["severity"], 9))
     confirmed = [f for f in findings if f.get("confirmed")]
     counts = {}
@@ -1241,7 +1344,8 @@ def build_html_report(url, fp, findings, nuclei_err, deep, dast_note=None):
     return HTML_TMPL % {"url": _html.escape(url), "date": date.today().isoformat(),
                         "summary": summary, "notes": notes_html, "fp": _html.escape(fp),
                         "count": len(confirmed), "rows": rows, "session": session_html,
-                        "packet": _html.escape(claude_packet(url, fp))}
+                        "packet": _html.escape(claude_packet(url, fp) + "\n\n"
+                                               + business_logic_packet(biz))}
 
 
 def _slug(name):
@@ -1270,7 +1374,7 @@ def _sev_to_sarif(sev):
             "info": ("note", "0.0")}.get(sev, ("note", "0.0"))
 
 
-def build_json_report(url, fp, findings, nuclei_err, deep, dast_note=None):
+def build_json_report(url, fp, findings, nuclei_err, deep, dast_note=None, biz=None):
     """Machine-readable findings for dashboards / CI (no credentials, only a session hash)."""
     findings = sorted(findings, key=lambda f: SEV_ORDER.get(f["severity"], 9))
     confirmed = [f for f in findings if f.get("confirmed")]
@@ -1289,14 +1393,20 @@ def build_json_report(url, fp, findings, nuclei_err, deep, dast_note=None):
                       "cvss_indicative_score": _cvss(f["severity"])[0],
                       "cvss_indicative_vector": _cvss(f["severity"])[1],
                       "confirmed": bool(f.get("confirmed"))} for f in confirmed],
+        "business_logic_leads": [{"category": c, "where": w, "name": n, "hypothesis": h}
+                                 for c, w, n, h in (biz or [])],
         "disclaimer": "No findings is NOT proof the site is secure. CVSS is indicative "
-                      "(banded by severity) -- score each finding in context before a submission.",
+                      "(banded by severity) -- score each finding in context before a submission. "
+                      "business_logic_leads are deterministically-mined test hypotheses, NOT "
+                      "confirmed findings -- a human/Claude must execute and judge them.",
     }
     return json.dumps(doc, indent=2)
 
 
-def build_sarif_report(url, fp, findings, nuclei_err, deep, dast_note=None):
-    """SARIF 2.1.0 so findings upload to GitHub code scanning (the repo's Security tab)."""
+def build_sarif_report(url, fp, findings, nuclei_err, deep, dast_note=None, biz=None):
+    """SARIF 2.1.0 so findings upload to GitHub code scanning (the repo's Security tab).
+    Business-logic leads are intentionally omitted: SARIF is for confirmed results, and a
+    lead is not one -- it stays in the MD/HTML/JSON reports' manual section."""
     confirmed = [f for f in findings if f.get("confirmed")]
     rules, rule_ids, results = [], set(), []
     for f in confirmed:
@@ -1369,6 +1479,8 @@ def scan(url, deep, dast=False, oob=None):
     findings += scan_csrf(url)
     _log("Host header injection (reflected absolute URL)")
     findings += scan_host_header(url)
+    _log("Tier-2 business-logic lead mining (links + forms)")
+    biz = scan_business_logic(url)
     if AUTH["cookie"] or AUTH["header"]:
         _log("JWT analysis (supplied session token)")
         findings += scan_jwt()
@@ -1386,7 +1498,7 @@ def scan(url, deep, dast=False, oob=None):
              % (" + OOB" if oob else ""))
         dast_findings, dast_note = scan_dast(url, oob)
         findings += dast_findings
-    return (url, fp, _dedup_findings(findings), nuclei_err, deep, dast_note)
+    return (url, fp, _dedup_findings(findings), nuclei_err, deep, dast_note, biz)
 
 
 def self_test():
@@ -1596,6 +1708,26 @@ def self_test():
                            {"name": "A", "detail": "d", "severity": "high"},
                            {"name": "B", "detail": "d", "severity": "low"}])
     assert [f["name"] for f in _dd] == ["A", "B"]
+    # Tier-2 business-logic lead mining: forms parsed, signal names classified, non-signal dropped
+    assert _form_fields('<form method="POST" action="/buy"><input name="price">'
+                        '<select name="qty"></select></form>') == [("post", "/buy", ["price", "qty"])]
+    assert _page_param_names("http://x/", '<a href="/go?coupon=X&q=1">') == ["coupon", "q"]
+    _bc = _biz_candidates(["coupon", "user_id", "q"],
+                          '<form method="post" action="/x"><input name="role"></form>')
+    _cats = {c[0] for c in _bc}
+    assert "coupon / discount abuse" in _cats and "privilege via parameter" in _cats
+    assert "horizontal access (action-level IDOR)" in _cats
+    assert all(len(c) == 4 for c in _bc)
+    assert not any(c[2] == "q" for c in _bc)  # 'q' matches no business-logic signal -> no lead
+    _pkt = business_logic_packet(_bc)
+    assert "Tier-2 business-logic test plan" in _pkt and "not** confirmed findings" in _pkt
+    assert "No state-changing" in business_logic_packet([])
+    # leads thread into the MD + JSON reports (and are NOT counted as findings)
+    _rep = build_report("http://x", "fp", [], None, False, None, _bc)
+    assert "Tier-2 business-logic test plan" in _rep and "Confirmed findings (0)" in _rep
+    _jb = json.loads(build_json_report("http://x", "fp", [], None, False, None, _bc))
+    assert _jb["business_logic_leads"] and _jb["business_logic_leads"][0]["category"]
+    assert _jb["summary"] == {}  # leads never inflate the confirmed-finding counts
     # CVSS banding: higher severity -> higher indicative score, vector string present
     assert _cvss("critical")[0] > _cvss("high")[0] > _cvss("medium")[0] > _cvss("low")[0]
     assert _cvss("high")[1].startswith("CVSS:3.1/")
@@ -1636,8 +1768,10 @@ def live_test():
     AUTH["cookie"] = "user=A"
     try:
         time.sleep(2)
-        _, _, findings, _, _, _ = scan("http://127.0.0.1:%d" % port, deep=False, dast=True)
+        _, _, findings, _, _, _, biz = scan("http://127.0.0.1:%d" % port, deep=False, dast=True)
         names = [f["name"] for f in findings]
+        assert any(c[0] == "horizontal access (action-level IDOR)" for c in biz), \
+            "live-test FAILED: business-logic miner missed the account/id surface"
         assert any("Reflected XSS" in n for n in names), "live-test FAILED: DAST missed XSS"
         assert any("SQL injection" in n for n in names), "live-test FAILED: DAST missed SQLi"
         assert any("IDOR" in n for n in names), "live-test FAILED: 2-account replay missed IDOR"

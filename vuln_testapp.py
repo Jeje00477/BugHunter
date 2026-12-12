@@ -91,7 +91,12 @@ class H(BaseHTTPRequestHandler):
                             '<a href="/account?id=1001">account</a> '
                             '<a href="/download?file=readme.txt">download</a> '
                             '<a href="/ping?host=127.0.0.1">ping</a> '
-                            '<a href="/greet?name=guest">greet</a></body></html>')
+                            '<a href="/greet?name=guest">greet</a> '
+                            # business-logic surface for the Tier-2 lead miner (user_id link + checkout form)
+                            '<a href="/account?user_id=1001">my account</a>'
+                            '<form method="post" action="/checkout">'
+                            '<input name="amount"><input name="coupon"></form>'
+                            '</body></html>')
 
 
 if __name__ == "__main__":
