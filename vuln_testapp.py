@@ -8,6 +8,7 @@ Used by `scan.py --live-test` to prove the scanner actually catches bugs.
   /ping?host=     OS command injection (user input into a shell command)
   /greet?name=    SSTI (user input rendered as template source, {{expr}} evaluated)
   /  (homepage)   Host header injection: builds a canonical link from the Host header
+  /xmlrpc.php (POST) XXE: resolves external SYSTEM entities (reads the referenced file)
 Run standalone: python vuln_testapp.py 8899
 """
 import os
@@ -92,11 +93,33 @@ class H(BaseHTTPRequestHandler):
                             '<a href="/download?file=readme.txt">download</a> '
                             '<a href="/ping?host=127.0.0.1">ping</a> '
                             '<a href="/greet?name=guest">greet</a> '
+                            '<a href="/xmlrpc.php">xml-rpc</a> '
                             # business-logic surface for the Tier-2 lead miner (user_id link + checkout form)
                             '<a href="/account?user_id=1001">my account</a>'
                             '<form method="post" action="/checkout">'
                             '<input name="amount"><input name="coupon"></form>'
                             '</body></html>')
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+        if u.path == "/xmlrpc.php":
+            # VULN: resolves an external SYSTEM entity by actually reading the file -> XXE
+            m = re.search(r'<!ENTITY\s+\w+\s+SYSTEM\s+"file://([^"]+)"', body)
+            out = "no entity"
+            if m and "&xxe;" in body:
+                path = m.group(1)
+                if re.match(r"/[A-Za-z]:/", path):
+                    path = path[1:]  # strip the leading slash before a Windows drive letter
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                        out = fh.read(4096)
+                except Exception:
+                    out = "parse error"
+            self._send(200, "<result>%s</result>" % out)
+        else:
+            self._send(404, "<html><body>not found</body></html>")
 
 
 if __name__ == "__main__":

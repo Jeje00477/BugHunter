@@ -35,7 +35,7 @@ Give it a URL; it runs authorized, non-destructive checks and writes a report.
 - **Known-class coverage** — exposed files/secrets, misconfig, known CVEs, default logins, subdomain takeover (via `httpx` + `nuclei`), missing security headers, insecure cookie flags (`Secure`/`HttpOnly`), CORS origin-reflection, **leaked credentials in first-party JS bundles** (high-confidence patterns: AWS/Google/Slack/Stripe/GitHub keys, private keys), and **GraphQL introspection left enabled** (confirmed by an actual schema response).
 - **Exposed API & management surface** — Swagger/OpenAPI specs, Spring Boot `actuator` (incl. `/env`, which leaks config and secrets), Prometheus `/metrics`, Go `pprof` — each confirmed by a distinctive marker, guarded against catch-all 200 pages.
 - **Readable CLI** — a banner, per-stage progress, and a colour-coded severity summary printed to **stderr** (so `--out`/piped JSON/SARIF on stdout stays clean); honours `NO_COLOR` and plain pipes.
-- **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) + **open redirect** (canary-confirmed) + **SSRF** + **path traversal / LFI** (confirmed by real system-file content) + **blind OS command injection** (OOB-confirmed, with `--oob`) on crawled, in-scope parameters.
+- **`--dast` active fuzzing** — reflected XSS (`dalfox`) + SQL injection (`sqlmap`) + **open redirect** (canary-confirmed) + **SSRF** + **path traversal / LFI** (confirmed by real system-file content) + **SSTI** + **XXE** (classic XML endpoints, confirmed by real file-read or an OOB callback) + **blind OS command injection** (OOB-confirmed, with `--oob`) on crawled, in-scope parameters.
 - **CSRF hygiene** — flags POST forms that carry no anti-CSRF token (a lead, reported at low severity, since an app may validate via a custom header / SameSite cookie instead).
 - **Host header injection** — poisons the `Host` / `X-Forwarded-Host` headers and reports a confirmed finding only when the app reflects the attacker host into an absolute URL in the response — the password-reset-poisoning / cache-poisoning primitive (full reset-link takeover still needs the reset flow, which stays in the manual packet).
 - **Tier-2 business-logic test plan** — the scanner *cannot* confirm a business-logic bug (that needs reasoning, live execution and judgement), so it is honest about it: it deterministically mines the app's links and forms, classifies every state-changing parameter/field (price/qty, coupon, role/plan, workflow step, user id, email/reset), and emits a concrete, testable **hypothesis** for each — a prioritised to-execute list tied to the validation gate. These are **leads, never findings**: they're kept out of the severity counts and the SARIF results, and live in the manual section of the MD/HTML/JSON report.
@@ -209,7 +209,10 @@ This is defensive, white-hat tooling.
 - [x] Scan history + diffing (`--diff`)
 - [x] `pip install` + `bughunter` command
 - [x] SSRF — in-band (cloud-metadata) + blind via built-in OOB collaborator (`--oob`)
+- [x] LFI · SSTI · XXE · blind command injection (OOB) · JWT · 2-account IDOR · Host-header injection
+- [x] Tier-2 business-logic test-plan generator (deterministic lead mining, honestly not auto-confirmed)
 - [ ] Form-based login automation (today: supply a cookie/bearer)
+- [ ] Claude-assist loop that *executes* the Tier-2 leads (validation-gated), not just lists them
 
 ---
 
