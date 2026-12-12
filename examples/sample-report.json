@@ -1,16 +1,16 @@
 {
   "tool": "BugHunter",
-  "version": "1.12.0",
+  "version": "1.15.0",
   "target": "https://shop.example.com",
   "date": "2026-12-12",
   "fingerprint": "https://shop.example.com [200] [nginx, React, Express] [Acme Shop]",
   "authenticated_session": null,
   "deep": false,
-  "dast_note": "fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF + path-traversal + SSTI + XXE + blind cmdi/OOB)",
+  "dast_note": "fuzzed 8 parameterized URL(s) (dalfox XSS + sqlmap SQLi + open-redirect + SSRF + path-traversal + SSTI + XXE + reset-poisoning + blind cmdi/OOB)",
   "nuclei_error": null,
   "summary": {
     "high": 8,
-    "medium": 3,
+    "medium": 5,
     "low": 2
   },
   "findings": [
@@ -114,6 +114,24 @@
       "confirmed": true
     },
     {
+      "severity": "medium",
+      "name": "Password-reset host-header poisoning (reset link from Host header)",
+      "detail": "the reset response at /forgot-password built a link from the attacker-controlled host -> victim's reset link is hijackable",
+      "fix": "Build absolute URLs (reset links, redirects, canonical tags) from a server-side allowlist of known hosts; never trust the Host / X-Forwarded-Host request header.",
+      "cvss_indicative_score": 5.3,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "confirmed": true
+    },
+    {
+      "severity": "medium",
+      "name": "Email-change form without CSRF token or password re-auth",
+      "detail": "a state-changing email form at /settings has neither an anti-CSRF token nor a password field -> CSRF / hijacked session can take over the account",
+      "fix": "Require the current password (re-authentication) and an anti-CSRF token to change an account email, and confirm the new address via a link sent to the OLD email before switching.",
+      "cvss_indicative_score": 5.3,
+      "cvss_indicative_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "confirmed": true
+    },
+    {
       "severity": "low",
       "name": "Cookie missing Secure+HttpOnly",
       "detail": "cookie 'session'",
@@ -135,39 +153,87 @@
   "business_logic_leads": [
     {
       "category": "horizontal access (action-level IDOR)",
-      "where": "URL/link parameter",
       "name": "user_id",
-      "hypothesis": "point the action at another user's id -> act on their object (confirm per-object authz)"
-    },
-    {
-      "category": "coupon / discount abuse",
-      "where": "URL/link parameter",
-      "name": "coupon",
-      "hypothesis": "reuse a one-time code, stack several, or apply to ineligible items (often a race too)"
-    },
-    {
-      "category": "workflow bypass",
-      "where": "URL/link parameter",
-      "name": "step",
-      "hypothesis": "skip to a later step, replay an earlier one, or jump state -> bypass payment/verification"
-    },
-    {
-      "category": "parameter tampering (numeric)",
-      "where": "POST form field (action /checkout)",
-      "name": "amount",
-      "hypothesis": "set it negative / zero / huge / a decimal -> underpayment, free items, or integer overflow"
-    },
-    {
-      "category": "parameter tampering (numeric)",
-      "where": "POST form field (action /checkout)",
-      "name": "qty",
-      "hypothesis": "set it negative / zero / huge / a decimal -> underpayment, free items, or integer overflow"
+      "where": "URL parameter on https://shop.example.com/account?user_id=1001",
+      "hypothesis": "point the action at another user's id -> act on their object (confirm per-object authz)",
+      "priority": 3,
+      "test_values": [
+        "<another user's id>"
+      ],
+      "test_how": "resend with `user_id` pointing at another user's id and check you can read or act on it",
+      "recon": null
     },
     {
       "category": "privilege via parameter",
-      "where": "POST form field (action /checkout)",
       "name": "role",
-      "hypothesis": "raise the value to a higher role/plan -> privilege escalation if the server trusts the input"
+      "where": "POST form field (action /checkout)",
+      "hypothesis": "raise the value to a higher role/plan -> privilege escalation if the server trusts the input",
+      "priority": 3,
+      "test_values": [
+        "admin",
+        "superuser",
+        "true",
+        "1"
+      ],
+      "test_how": "resend with `role` set to each value and check whether a higher role/flag is granted",
+      "recon": null
+    },
+    {
+      "category": "coupon / discount abuse",
+      "name": "coupon",
+      "where": "URL parameter on https://shop.example.com/cart?coupon=SAVE10",
+      "hypothesis": "reuse a one-time code, stack several, or apply to ineligible items (often a race too)",
+      "priority": 2,
+      "test_values": [
+        "<reuse a used code>",
+        "<two codes at once>",
+        "<code on ineligible cart>"
+      ],
+      "test_how": "apply `coupon` again after it is consumed, stack two codes, or apply it where it shouldn't qualify",
+      "recon": null
+    },
+    {
+      "category": "workflow bypass",
+      "name": "step",
+      "where": "URL parameter on https://shop.example.com/checkout?step=4",
+      "hypothesis": "skip to a later step, replay an earlier one, or jump state -> bypass payment/verification",
+      "priority": 2,
+      "test_values": [
+        "<final-step id>",
+        "<confirmation state>"
+      ],
+      "test_how": "request the later step directly with `step`, skipping payment/verification",
+      "recon": null
+    },
+    {
+      "category": "parameter tampering (numeric)",
+      "name": "amount",
+      "where": "POST form field (action /checkout)",
+      "hypothesis": "set it negative / zero / huge / a decimal -> underpayment, free items, or integer overflow",
+      "priority": 2,
+      "test_values": [
+        "-1",
+        "0",
+        "999999",
+        "1.00000001"
+      ],
+      "test_how": "resend the request with `amount` set to each value and watch the price/total/quantity accepted",
+      "recon": null
+    },
+    {
+      "category": "parameter tampering (numeric)",
+      "name": "qty",
+      "where": "POST form field (action /checkout)",
+      "hypothesis": "set it negative / zero / huge / a decimal -> underpayment, free items, or integer overflow",
+      "priority": 2,
+      "test_values": [
+        "-1",
+        "0",
+        "999999",
+        "1.00000001"
+      ],
+      "test_how": "resend the request with `qty` set to each value and watch the price/total/quantity accepted",
+      "recon": null
     }
   ],
   "disclaimer": "No findings is NOT proof the site is secure. CVSS is indicative (banded by severity) -- score each finding in context before a submission. business_logic_leads are deterministically-mined test hypotheses, NOT confirmed findings -- a human/Claude must execute and judge them."

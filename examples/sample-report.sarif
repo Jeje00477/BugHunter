@@ -6,7 +6,7 @@
       "tool": {
         "driver": {
           "name": "BugHunter",
-          "version": "1.12.0",
+          "version": "1.15.0",
           "informationUri": "https://github.com/Jeje00477/BugHunter",
           "rules": [
             {
@@ -114,6 +114,26 @@
               "name": "Host header injection (reflected in absolute URL)",
               "shortDescription": {
                 "text": "Host header injection (reflected in absolute URL)"
+              },
+              "properties": {
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "password-reset-host-header-poisoning-reset-link-from-host-header",
+              "name": "Password-reset host-header poisoning (reset link from Host header)",
+              "shortDescription": {
+                "text": "Password-reset host-header poisoning (reset link from Host header)"
+              },
+              "properties": {
+                "security-severity": "5.0"
+              }
+            },
+            {
+              "id": "email-change-form-without-csrf-token-or-password-re-auth",
+              "name": "Email-change form without CSRF token or password re-auth",
+              "shortDescription": {
+                "text": "Email-change form without CSRF token or password re-auth"
               },
               "properties": {
                 "security-severity": "5.0"
@@ -248,6 +268,26 @@
           "level": "warning",
           "message": {
             "text": "Host header injection (reflected in absolute URL) \u2014 the X-Forwarded-Host header is reflected into a URL in the response -- a password-reset-poisoning / cache-poisoning primitive"
+          },
+          "properties": {
+            "severity": "medium"
+          }
+        },
+        {
+          "ruleId": "password-reset-host-header-poisoning-reset-link-from-host-header",
+          "level": "warning",
+          "message": {
+            "text": "Password-reset host-header poisoning (reset link from Host header) \u2014 the reset response at /forgot-password built a link from the attacker-controlled host -> victim's reset link is hijackable"
+          },
+          "properties": {
+            "severity": "medium"
+          }
+        },
+        {
+          "ruleId": "email-change-form-without-csrf-token-or-password-re-auth",
+          "level": "warning",
+          "message": {
+            "text": "Email-change form without CSRF token or password re-auth \u2014 a state-changing email form at /settings has neither an anti-CSRF token nor a password field -> CSRF / hijacked session can take over the account"
           },
           "properties": {
             "severity": "medium"
